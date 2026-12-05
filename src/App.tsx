@@ -2,15 +2,15 @@ import React, { useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, useNavigate, useLocation } from 'react-router-dom';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { auth, googleProvider } from './lib/firebase';
-import { LogOut, Calendar, Users, Settings, LayoutDashboard, TrendingUp } from 'lucide-react';
+import { LogOut, Calendar, Users, Settings, LayoutDashboard, FlaskConical, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { cn } from './lib/utils';
 
 // Pages
 import Dashboard from './pages/Dashboard';
 import Cuadrante from './pages/Cuadrante';
 import Plantilla from './pages/Plantilla';
-import ComputoAnual from './pages/ComputoAnual';
 import Configuracion from './pages/Configuracion';
+import Simulador from './pages/Simulador';
 
 function ProtectedRoute({ children, user }: { children: React.ReactNode, user: User | null }) {
   const [authError, setAuthError] = useState<string | null>(null);
@@ -61,11 +61,12 @@ function ProtectedRoute({ children, user }: { children: React.ReactNode, user: U
 }
 
 function Layout({ children, user }: { children: React.ReactNode, user: User }) {
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const location = useLocation();
   const navItems = [
     { name: 'Resumen', path: '/', icon: LayoutDashboard },
     { name: 'Cuadrante', path: '/cuadrante', icon: Calendar },
-    { name: 'Cómputo Anual', path: '/computo-anual', icon: TrendingUp },
+    { name: 'Simulador', path: '/simulador', icon: FlaskConical },
     { name: 'Plantilla', path: '/plantilla', icon: Users },
     { name: 'Configuración', path: '/configuracion', icon: Settings },
   ];
@@ -73,24 +74,40 @@ function Layout({ children, user }: { children: React.ReactNode, user: User }) {
   const pathName = location.pathname.replace('/', '');
   const titleMap: Record<string, string> = {
     '': 'RESUMEN PRINCIPAL',
-    'cuadrante': 'CUADRANTE',
-    'computo-anual': 'CÓMPUTO ANUAL DE HORAS Y JORNADAS',
-    'plantilla': 'PLANTILLA DE AGENTES',
+    'cuadrante': 'CUADRANTE OFICIAL',
+    'simulador': 'LABORATORIO DE SIMULACIONES',
+    'plantilla': 'PLANTILLA Y GRUPOS',
     'configuracion': 'CONFIGURACIÓN'
   };
 
   return (
     <div className="flex h-screen bg-slate-950 text-slate-300 font-sans text-[13px] overflow-hidden">
       {/* Sidebar */}
-      <aside className="w-60 border-r border-slate-800 bg-slate-900/30 flex flex-col p-3 shrink-0 gap-4">
-        <div className="p-2 flex items-center gap-3 border-b border-slate-800 pb-4">
-          <div className="bg-indigo-500/20 border border-indigo-500/30 p-1.5 rounded text-indigo-400">
-            <Calendar size={18} />
-          </div>
-          <h1 className="font-bold text-slate-100 uppercase tracking-widest text-[12px]">Cuadrante 7x7</h1>
+      <aside className={cn(
+        "border-r border-slate-800 bg-slate-900/30 flex flex-col shrink-0 transition-all duration-200",
+        sidebarCollapsed ? "w-14 p-2 gap-3" : "w-48 p-2.5 gap-3"
+      )}>
+        <div className="p-1.5 flex items-center justify-between border-b border-slate-800 pb-3">
+          {!sidebarCollapsed && (
+            <div className="flex items-center gap-2 truncate">
+              <div className="bg-indigo-500/20 border border-indigo-500/30 p-1 rounded text-indigo-400 shrink-0">
+                <Calendar size={15} />
+              </div>
+              <h1 className="font-bold text-slate-100 uppercase tracking-widest text-[11px] truncate">Cuadrante</h1>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            className="p-1.5 text-slate-400 hover:text-indigo-300 hover:bg-slate-800 rounded transition-colors mx-auto"
+            title={sidebarCollapsed ? "Expandir menú" : "Contraer menú para ganar espacio"}
+            aria-label={sidebarCollapsed ? "Expandir menú" : "Contraer menú"}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
         </div>
         
-        <nav className="flex-1 space-y-1 overflow-y-auto flex flex-col gap-1 mt-2">
+        <nav className="flex-1 space-y-1 overflow-y-auto flex flex-col gap-1 mt-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const isActive = location.pathname === item.path;
@@ -98,27 +115,34 @@ function Layout({ children, user }: { children: React.ReactNode, user: User }) {
               <Link
                 key={item.name}
                 to={item.path}
+                title={sidebarCollapsed ? item.name : undefined}
                 className={cn(
-                  "flex items-center gap-3 px-3 py-2 transition-colors font-mono text-[11px] tracking-widest uppercase",
+                  "flex items-center gap-2.5 py-2 transition-colors font-mono text-[11px] tracking-wider uppercase",
+                  sidebarCollapsed ? "justify-center px-1" : "px-2.5",
                   isActive ? "text-indigo-400 bg-indigo-500/10 border-l-2 border-indigo-400" : "text-slate-500 hover:text-slate-200 border-l-2 border-transparent"
                 )}
               >
-                <Icon size={16} />
-                <span>{item.name}</span>
+                <Icon size={16} className="shrink-0" />
+                {!sidebarCollapsed && <span className="truncate">{item.name}</span>}
               </Link>
             )
           })}
         </nav>
 
-        <div className="p-3 border border-slate-800 bg-slate-900/50 rounded flex items-center justify-between">
-          <div className="flex items-center gap-3 truncate">
-            <img src={user.photoURL || `https://ui-avatars.com/api/?name=${user.email}&background=312e81&color=a5b4fc`} alt="Avatar" className="w-8 h-8 rounded opacity-80" />
-            <div className="truncate text-[10px] font-mono">
-              <p className="text-slate-300 truncate font-bold">{user.displayName || 'Admin'}</p>
-              <p className="text-indigo-400/80 truncate">{user.email}</p>
+        <div className={cn(
+          "border border-slate-800 bg-slate-900/50 rounded flex items-center",
+          sidebarCollapsed ? "justify-center p-1.5" : "justify-between p-2"
+        )}>
+          {!sidebarCollapsed && (
+            <div className="flex items-center gap-2 truncate">
+              <img src={user.photoURL || `https://ui-avatars.com/api/?name=${user.email}&background=312e81&color=a5b4fc`} alt="Avatar" className="w-7 h-7 rounded opacity-80 shrink-0" />
+              <div className="truncate text-[10px] font-mono">
+                <p className="text-slate-300 truncate font-bold">{user.displayName || 'Admin'}</p>
+                <p className="text-indigo-400/80 truncate">{user.email}</p>
+              </div>
             </div>
-          </div>
-          <button onClick={() => signOut(auth)} className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors">
+          )}
+          <button onClick={() => signOut(auth)} title="Cerrar sesión" className="p-1.5 text-slate-500 hover:text-rose-400 hover:bg-slate-800 rounded transition-colors">
             <LogOut size={14} />
           </button>
         </div>
@@ -137,7 +161,7 @@ function Layout({ children, user }: { children: React.ReactNode, user: User }) {
             </div>
           </div>
         </header>
-        <div className="flex-1 overflow-y-auto p-4 md:p-6">
+        <div className="flex-1 overflow-y-auto p-3 md:p-4">
           {children}
         </div>
       </main>
@@ -166,7 +190,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<ProtectedRoute user={user}><Dashboard /></ProtectedRoute>} />
         <Route path="/cuadrante" element={<ProtectedRoute user={user}><Cuadrante /></ProtectedRoute>} />
-        <Route path="/computo-anual" element={<ProtectedRoute user={user}><ComputoAnual /></ProtectedRoute>} />
+        <Route path="/simulador" element={<ProtectedRoute user={user}><Simulador /></ProtectedRoute>} />
         <Route path="/plantilla" element={<ProtectedRoute user={user}><Plantilla /></ProtectedRoute>} />
         <Route path="/configuracion" element={<ProtectedRoute user={user}><Configuracion /></ProtectedRoute>} />
       </Routes>

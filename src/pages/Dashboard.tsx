@@ -1,104 +1,366 @@
-import React, { useEffect, useState } from 'react';
-import { collection, getDocs, query } from 'firebase/firestore';
+import React, { useEffect, useMemo, useState } from 'react';
+import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-import { Users, Euro, FileText, AlertCircle } from 'lucide-react';
-import { Agente, ServicioExtraordinario, AusenciaJustificada, getEstadoAgenteEnFecha } from '../types';
+import { CalendarCheck2, FileSpreadsheet } from 'lucide-react';
+import {
+  Agente,
+  AusenciaJustificada,
+  ConfiguracionAnual,
+  Grupo,
+  ServicioExtraordinario,
+  TurnoImportado,
+} from '../types';
+import {
+  calcularContadoresPeriodo,
+  obtenerEtiquetaRegimen,
+} from '../lib/scheduleEngine';
+import { formatFechaVisual } from './Configuracion';
+import { endOfYear, format, parseISO, startOfYear } from 'date-fns';
+import * as xlsx from 'xlsx';
 
 export default function Dashboard() {
-  const [stats, setStats] = useState({
-    totalAgentes: 0,
-    costeExtras: 0,
-    apConsumidos: 0,
-  });
+  const [agentes, setAgentes] = useState<Agente[]>([]);
+  const [grupos, setGrupos] = useState<Grupo[]>([]);
+  const [config, setConfig] = useState<ConfiguracionAnual | null>(null);
+  const [extras, setExtras] = useState<ServicioExtraordinario[]>([]);
+  const [ausencias, setAusencias] = useState<AusenciaJustificada[]>([]);
+  const [turnosImportados, setTurnosImportados] = useState<TurnoImportado[]>([]);
+  const [anioFiltro, setAnioFiltro] = useState<number>(new Date().getFullYear());
+  const [agenteFestivosId, setAgenteFestivosId] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    async function loadStats() {
+    async function load() {
       try {
-        const [agentesSnap, extrasSnap, ausenciasSnap] = await Promise.all([
+        const [agSnap, grSnap, cfgSnap, exSnap, ausSnap, tiSnap] = await Promise.all([
           getDocs(collection(db, 'agentes')),
+          getDocs(collection(db, 'grupos')),
+          getDoc(doc(db, 'configuracion', 'anual')),
           getDocs(collection(db, 'servicios_extraordinarios')),
-          getDocs(collection(db, 'ausencias_justificadas'))
+          getDocs(collection(db, 'ausencias_justificadas')),
+          getDocs(collection(db, 'turnos_importados')),
         ]);
 
-        const agentes = agentesSnap.docs.map(d => d.data() as Agente);
-        const extras = extrasSnap.docs.map(d => d.data() as ServicioExtraordinario);
-        const ausencias = ausenciasSnap.docs.map(d => d.data() as AusenciaJustificada);
-
-        const costeTotal = extras.reduce((acc, curr) => acc + (curr.coste_calculado || 0), 0);
-        
-        // Contabilizar agentes en servicio activo hoy
-        const hoy = new Date();
-        const activosCount = agentes.filter(a => getEstadoAgenteEnFecha(a, hoy).estado === 'Activo').length;
-
-        // Calcular AP (1 AP = 1 ausencia de tipo AP)
-        let apCount = 0;
-        ausencias.forEach(a => {
-          if (a.tipo === 'AP') {
-            apCount += 1; 
+        setAgentes(agSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Agente)));
+        setGrupos(grSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Grupo)));
+        if (cfgSnap.exists()) {
+          const cfg = cfgSnap.data() as ConfiguracionAnual;
+          setConfig(cfg);
+          if (cfg.año && !isNaN(Number(cfg.año))) {
+            setAnioFiltro(Number(cfg.año));
           }
-        });
-
-        setStats({
-          totalAgentes: activosCount,
-          costeExtras: costeTotal,
-          apConsumidos: apCount
-        });
+        }
+        setExtras(
+          exSnap.docs.map((d) => ({ ...d.data(), id: d.id } as ServicioExtraordinario))
+        );
+        setAusencias(
+          ausSnap.docs.map((d) => ({ ...d.data(), id: d.id } as AusenciaJustificada))
+        );
+        setTurnosImportados(
+          tiSnap.docs.map((d) => ({ ...d.data(), id: d.id } as TurnoImportado))
+        );
       } catch (error) {
-        console.error("Error cargando dashboard:", error);
+        console.error('Error cargando resumen:', error);
       } finally {
         setLoading(false);
       }
     }
-    loadStats();
+    load();
   }, []);
 
-  if (loading) return <div className="text-[10px] font-mono text-slate-500 uppercase tracking-widest p-4">Cargando resumen...</div>;
+  const contadoresAnio = useMemo(() => {
+    const fBase = new Date(anioFiltro, 0, 1);
+    return calcularContadoresPeriodo(startOfYear(fBase), endOfYear(fBase), {
+      agentes,
+      grupos,
+      config,
+      ausencias,
+      turnosImportados,
+      extras,
+    });
+  }, [anioFiltro, agentes, grupos, config, ausencias, turnosImportados, extras]);
 
-  const kpis = [
-    { title: 'Agentes Activos (Operativos)', value: stats.totalAgentes, icon: Users, color: 'text-indigo-400', bg: 'bg-indigo-500/20 border-indigo-500/30' },
-    { title: 'Coste Extras (Anual)', value: `€${stats.costeExtras.toFixed(2)}`, icon: Euro, color: 'text-emerald-400', bg: 'bg-emerald-500/20 border-emerald-500/30' },
-    { title: 'Asuntos Propios (Usados)', value: stats.apConsumidos, icon: FileText, color: 'text-amber-400', bg: 'bg-amber-500/20 border-amber-500/30' },
-  ];
+  const exportarInformeExtrasExcel = () => {
+    const prefijo = `${anioFiltro}-`;
+    const extrasAnio = extras
+      .filter((e) => e.fecha_inicio.startsWith(prefijo))
+      .sort((a, b) => a.fecha_inicio.localeCompare(b.fecha_inicio));
+
+    const mapaAgentes = new Map<string, Agente>(
+      agentes.map((a): [string, Agente] => [a.id || '', a])
+    );
+
+    const filas: any[][] = [
+      [`INFORME DE SERVICIOS EXTRAORDINARIOS - AÑO ${anioFiltro}`],
+      ['FECHA', 'TIP', 'AGENTE', 'CATEGORÍA', 'INICIO', 'FIN', 'HORAS', 'IMPORTE (€)', 'MOTIVO'],
+    ];
+
+    extrasAnio.forEach((ex) => {
+      const ag = mapaAgentes.get(ex.id_agente);
+      filas.push([
+        format(parseISO(ex.fecha_inicio), 'dd/MM/yyyy'),
+        ag?.placa || '—',
+        ag?.nombre || 'Desconocido',
+        ag?.categoria || '—',
+        format(parseISO(ex.fecha_inicio), 'HH:mm'),
+        format(parseISO(ex.fecha_fin), 'HH:mm'),
+        Number(ex.horas_totales.toFixed(2)),
+        Number(ex.coste_calculado.toFixed(2)),
+        ex.motivo,
+      ]);
+    });
+
+    const ws = xlsx.utils.aoa_to_sheet(filas);
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, `Extras_${anioFiltro}`);
+    xlsx.writeFile(wb, `informe_horas_extras_${anioFiltro}.xlsx`);
+  };
+
+  if (loading) {
+    return (
+      <div className="text-[10px] font-mono text-slate-500 uppercase tracking-widest p-4">
+        Calculando saldos y control de festivos...
+      </div>
+    );
+  }
+
+  const agentesFestivosFiltrados =
+    agenteFestivosId === 'ALL'
+      ? agentes
+      : agentes.filter((a) => a.id === agenteFestivosId);
 
   return (
-    <div className="space-y-6 flex flex-col h-full">
-      <h1 className="text-sm font-bold text-slate-100 uppercase tracking-widest">Resumen del Sistema</h1>
-      
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {kpis.map((kpi, i) => {
-          const Icon = kpi.icon;
-          return (
-            <div key={i} className="bg-slate-900/50 border border-slate-800 p-4 rounded flex flex-col gap-3 relative overflow-hidden group hover:border-slate-700 transition-colors">
-              <div className="absolute inset-0 opacity-10 bg-[radial-gradient(#334155_1px,transparent_1px)] [background-size:16px_16px]"></div>
-              <div className="flex justify-between items-start z-10">
-                <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{kpi.title}</p>
-                <div className={`p-1.5 rounded border ${kpi.bg}`}>
-                  <Icon size={16} className={kpi.color} />
-                </div>
-              </div>
-              <div className="z-10">
-                <p className="text-2xl font-mono text-slate-100">{kpi.value}</p>
-              </div>
-            </div>
-          )
-        })}
+    <div className="space-y-5 pb-8">
+      {/* Cabecera limpia */}
+      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 shrink-0">
+        <div>
+          <h1 className="text-sm font-bold text-slate-100 uppercase tracking-widest">
+            Control Anual de Saldos, Extras y Festivos
+          </h1>
+          <p className="text-[10px] font-mono text-slate-400 mt-0.5">
+            Resumen por efectivo de horas ordinarias, horas extras ganadas, AP, vacaciones y festivos trabajados o en libranza.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 font-mono text-[11px]">
+          <span className="text-slate-400 text-[10px] uppercase">Año:</span>
+          <input
+            type="number"
+            min={2024}
+            max={2035}
+            value={anioFiltro}
+            onChange={(e) => setAnioFiltro(parseInt(e.target.value) || anioFiltro)}
+            className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-bold text-indigo-300 outline-none"
+          />
+          <button
+            type="button"
+            onClick={exportarInformeExtrasExcel}
+            className="bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-3 py-1.5 rounded text-[10px] font-bold uppercase tracking-widest flex items-center gap-1.5 transition-colors"
+          >
+            <FileSpreadsheet size={13} /> Exportar Extras (Intervención)
+          </button>
+        </div>
       </div>
 
-      <div className="bg-slate-900/30 p-4 rounded border border-slate-800 mt-4 flex-1">
-        <div className="flex items-center gap-2 mb-3">
-          <AlertCircle className="text-indigo-400" size={16} />
-          <h2 className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Registro de Eventos</h2>
+      {/* Tabla principal: Desglose Individual por Efectivo */}
+      <div className="bg-slate-900/50 border border-slate-800 rounded overflow-hidden shrink-0">
+        <div className="px-4 py-2 bg-slate-900 border-b border-slate-800">
+          <h2 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest">
+            Desglose Individual por Efectivo ({anioFiltro})
+          </h2>
         </div>
-        <div className="space-y-3 font-mono text-[10px]">
-          <div className="border-l-2 border-emerald-500 pl-3 py-1">
-            <div className="text-slate-500">SISTEMA INICIALIZADO</div>
-            <div className="text-slate-300">Sin alertas críticas en la planificación actual.</div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left font-mono text-[11px] border-collapse">
+            <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 text-[10px]">
+              <tr>
+                <th className="px-3 py-2">TIP / EFECTIVO</th>
+                <th className="px-3 py-2">GRUPO / RÉGIMEN</th>
+                <th className="px-3 py-2 text-center">TURNOS (M / T)</th>
+                <th className="px-3 py-2 text-center">H. ORD. ANUALES</th>
+                <th className="px-3 py-2 text-center">ASUNTOS PROPIOS</th>
+                <th className="px-3 py-2 text-center">VACACIONES</th>
+                <th className="px-3 py-2 text-center">BAJAS / AUS.</th>
+                <th className="px-3 py-2 text-center text-sky-300">FEST. TRAB.</th>
+                <th className="px-3 py-2 text-center text-amber-300">FEST. LIBRANZA</th>
+                <th className="px-3 py-2 text-right text-emerald-300">HORAS EXTRAS (h / €)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {agentes.map((ag) => {
+                const r = ag.id ? contadoresAnio[ag.id] : undefined;
+                const { textoCorto } = obtenerEtiquetaRegimen(ag, grupos, config);
+                const otrasAus =
+                  (r?.bajasIT ?? 0) +
+                  (r?.comisionesCS ?? 0) +
+                  (r?.excedenciasEX ?? 0) +
+                  (r?.juiciosJ ?? 0);
+
+                return (
+                  <tr
+                    key={ag.id}
+                    className="border-b border-slate-800/50 hover:bg-indigo-500/5"
+                  >
+                    <td className="px-3 py-2">
+                      <span className="text-indigo-300 font-bold mr-1.5">#{ag.placa}</span>
+                      <span className="font-bold text-slate-100">{ag.nombre}</span>
+                    </td>
+                    <td className="px-3 py-2 text-[10px] text-slate-300">
+                      {textoCorto}
+                      {ag.turno_fijo_preferente && ag.turno_fijo_preferente !== 'AUTO'
+                        ? ` · Solo ${ag.turno_fijo_preferente}`
+                        : ''}
+                      {ag.exento_cambio_ciclo ? ' · Sem. Fijas' : ''}
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      <span className="text-sky-300 font-bold">{r?.diasM ?? 0}M</span>
+                      <span className="text-slate-600 mx-1">/</span>
+                      <span className="text-amber-300 font-bold">{r?.diasT ?? 0}T</span>
+                    </td>
+                    <td className="px-3 py-2 text-center font-bold text-slate-100">
+                      {(r?.horasOrdinarias ?? 0).toFixed(0)} h
+                    </td>
+                    <td className="px-3 py-2 text-center">
+                      <span
+                        className={`font-bold ${
+                          (r?.apRestantes ?? 0) <= 0 ? 'text-rose-400' : 'text-indigo-300'
+                        }`}
+                      >
+                        {r?.apRestantes ?? ag.asuntos_propios_total} disp.
+                      </span>{' '}
+                      <span className="text-slate-500">
+                        ({r?.apConsumidos ?? 0}/{ag.asuntos_propios_total})
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-center text-teal-300 font-bold">
+                      {r?.vacacionesConsumidas ?? 0} / {ag.dias_vacaciones_total ?? 22}d
+                    </td>
+                    <td className="px-3 py-2 text-center text-rose-300">
+                      {otrasAus > 0 ? `${otrasAus} d` : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-center font-bold text-sky-300">
+                      {r?.festivosTrabajados.length ?? 0}
+                    </td>
+                    <td className="px-3 py-2 text-center font-bold text-amber-300">
+                      {r?.festivosEnLibranza.length ?? 0}
+                    </td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                      <span
+                        className={`font-bold ${
+                          (r?.horasExtras ?? 0) > 0 ? 'text-emerald-300' : 'text-slate-500'
+                        }`}
+                      >
+                        {(r?.horasExtras ?? 0).toFixed(1)}h · €{(r?.costeExtras ?? 0).toFixed(2)}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Nuevo Apartado: Control de Días Festivos (Trabajados vs Coincidencia con Libranza) */}
+      <div className="bg-slate-900/50 border border-slate-800 rounded">
+        <div className="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+          <div className="flex items-center gap-2">
+            <CalendarCheck2 size={15} className="text-rose-400" />
+            <h2 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest">
+              Control de Festivos Oficiales ({anioFiltro}) — Trabajados vs. Coincidencia con Libranza
+            </h2>
           </div>
-          <div className="border-l-2 border-slate-700 pl-3 py-1">
-            <div className="text-slate-500">VERIFICACIÓN DE LÍMITES</div>
-            <div className="text-slate-300">Límites de horas ordinarias correctos.</div>
-          </div>
+
+          <select
+            aria-label="Filtrar festivos por agente"
+            value={agenteFestivosId}
+            onChange={(e) => setAgenteFestivosId(e.target.value)}
+            className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-[10px] font-mono text-slate-200 outline-none"
+          >
+            <option value="ALL">TODOS LOS EFECTIVOS</option>
+            {agentes.map((a) => (
+              <option key={a.id} value={a.id}>
+                #{a.placa} · {a.nombre}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-3 font-mono text-[10px]">
+          {agentesFestivosFiltrados.map((ag) => {
+            const r = ag.id ? contadoresAnio[ag.id] : undefined;
+            const trabajados = r?.festivosTrabajados || [];
+            const libranza = r?.festivosEnLibranza || [];
+
+            return (
+              <div
+                key={ag.id}
+                className="bg-slate-950/70 border border-slate-800 rounded p-3 space-y-2.5"
+              >
+                <div className="flex justify-between items-center border-b border-slate-800 pb-1.5">
+                  <div>
+                    <span className="text-indigo-300 font-bold mr-1.5">#{ag.placa}</span>
+                    <span className="font-bold text-slate-100 text-xs">{ag.nombre}</span>
+                  </div>
+                  <div className="flex gap-2 text-[9px]">
+                    <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-bold">
+                      {trabajados.length} trabajados
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                      {libranza.length} en libranza
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <div className="text-[9px] font-bold text-sky-400 uppercase mb-1">
+                      Días Festivos Trabajados
+                    </div>
+                    {trabajados.length > 0 ? (
+                      <ul className="space-y-1">
+                        {trabajados.map((f) => (
+                          <li
+                            key={f.fecha}
+                            className="flex justify-between items-center bg-sky-500/10 border border-sky-500/20 rounded px-2 py-1"
+                          >
+                            <span className="text-slate-200 truncate mr-1">
+                              <strong>{formatFechaVisual(f.fecha)}</strong> · {f.nombre}
+                            </span>
+                            <span className="text-sky-300 font-bold shrink-0">{f.turno}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="text-slate-500 italic">Ningún festivo trabajado</div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="text-[9px] font-bold text-amber-400 uppercase mb-1">
+                      Festivos en Libranza Semanal
+                    </div>
+                    {libranza.length > 0 ? (
+                      <ul className="space-y-1">
+                        {libranza.map((f) => (
+                          <li
+                            key={f.fecha}
+                            className="flex justify-between items-center bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1"
+                          >
+                            <span className="text-slate-200 truncate mr-1">
+                              <strong>{formatFechaVisual(f.fecha)}</strong> · {f.nombre}
+                            </span>
+                            <span className="text-amber-300 font-bold shrink-0">L</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="text-slate-500 italic">Ningún festivo en libranza</div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

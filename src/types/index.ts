@@ -2,6 +2,39 @@ export type CategoriaAgente = 'Agente' | 'Oficial' | 'Oficial-Jefe';
 
 export type EstadoAgente = 'Activo' | 'Baja Médica' | 'Comisión de Servicio' | 'Excedencia';
 
+export type RegimenTurno = string; // ID del ciclo en catalogo_ciclos ('7x7_grupo' = ciclo de su grupo, 'fijo_lv_manana', 'fijo_lv_tarde' o cualquier ciclo creado)
+
+export type ModoCadenciaCiclo = 'bloques' | 'semanal' | 'secuencia';
+export type TurnoCicloTrabajo = 'AUTO' | 'M' | 'T' | 'N';
+export type PasoSecuenciaCiclo = 'AUTO' | 'M' | 'T' | 'N' | 'L';
+
+export interface DefinicionCiclo {
+  id: string;
+  nombre: string;
+  es_sistema?: boolean; // Protege contra borrado accidental (pero permite edición total)
+  modo: ModoCadenciaCiclo;
+  dias_trabajo?: number; // modo === 'bloques' (ej. 7)
+  dias_descanso?: number; // modo === 'bloques' (ej. 7)
+  dias_semana_activos?: DiaSemana[]; // modo === 'semanal' (ej. lunes..viernes)
+  secuencia?: PasoSecuenciaCiclo[]; // modo === 'secuencia' (ej. ['M','M','T','T','N','N','L','L','L','L'])
+  turno_trabajo: TurnoCicloTrabajo; // Para 'bloques' y 'semanal' ('AUTO' reparte M/T; 'M','T','N' fijan turno)
+  trabaja_festivos: boolean;
+  trabaja_sabados: boolean;
+  trabaja_domingos: boolean;
+  suma_operativo_grupo: boolean; // Si computa en el umbral >=4 de reparto M/T del día
+}
+
+export interface AsignacionTemporalAgente {
+  id: string;
+  fecha_desde: string; // YYYY-MM-DD
+  fecha_hasta?: string; // YYYY-MM-DD (vacío = indefinido desde fecha_desde)
+  id_grupo?: string;
+  regimen_turno?: string;
+  turno_fijo_preferente?: TurnoCicloTrabajo;
+  exento_cambio_ciclo?: boolean;
+  motivo?: string;
+}
+
 export interface PeriodoEstado {
   id?: string;
   tipo: EstadoAgente; // 'Baja Médica' | 'Comisión de Servicio' | 'Excedencia'
@@ -11,31 +44,26 @@ export interface PeriodoEstado {
   creado_el?: string;
 }
 
-export type TipoJornadaAgente = '7x7' | 'COMODIN_4D' | 'ESPECIAL';
-
-export interface AsignacionJornadaAgente {
-  id?: string;
-  tipo_jornada: TipoJornadaAgente;
-  fecha_desde: string; // YYYY-MM-DD
-  fecha_hasta?: string; // YYYY-MM-DD
-  id_grupo?: string; // Para 7x7
-  id_jornada_especial?: string; // Si es una jornada especial personalizada
-}
-
 export interface Agente {
   id?: string;
   nombre: string;
   placa: string;
   id_grupo: string;
   categoria: CategoriaAgente;
+  regimen_turno?: RegimenTurno; // '7x7_grupo' (sigue ciclo de su grupo) o ID de cualquier ciclo del catálogo
+  exento_cambio_ciclo?: boolean; // Si true, mantiene siempre sus semanas pares/impares sin invertir tras vacaciones
+  turno_fijo_preferente?: TurnoCicloTrabajo; // 'AUTO' (normal) | 'M' (Siempre Mañana) | 'T' (Siempre Tarde) | 'N'
+  trabaja_festivos_override?: boolean | null; // null/undefined = según ciclo; true = trabaja; false = libra festivos
+  trabaja_sabados_override?: boolean | null; // null/undefined = según ciclo
+  trabaja_domingos_override?: boolean | null; // null/undefined = según ciclo
+  patron_inicio_individual?: string; // YYYY-MM-DD opcional para desfasar inicio de ciclo de este agente
+  asignaciones_temporales?: AsignacionTemporalAgente[]; // Cambios de grupo/ciclo/condición acotados por fechas
   asuntos_propios_total: number;
+  dias_vacaciones_total?: number; // Saldo anual de referencia (por defecto 22 o mes vacacional)
   estado?: EstadoAgente; // Estado administrativo legado
   fecha_estado_desde?: string; // YYYY-MM-DD legado
   fecha_estado_hasta?: string; // YYYY-MM-DD legado
   periodos_estado?: PeriodoEstado[]; // Historial dinámico de situaciones
-  fecha_incorporacion?: string; // YYYY-MM-DD para altas futuras
-  asignaciones_jornada?: AsignacionJornadaAgente[]; // Historial de jornadas
-  modificaciones_turno?: ModificacionTurno[]; // Historial de cambios manuales voluntarios o necesidades del servicio
 }
 
 /**
@@ -121,6 +149,7 @@ export interface VigenciaCuadrante {
   fecha_desde: string; // YYYY-MM-DD (fecha desde la que entra en vigor este cambio)
   descripcion?: string;
   patron_inicio?: string; // YYYY-MM-DD inicio de ciclo de referencia
+  id_ciclo?: string; // Cambiar ciclo del grupo a partir de esta vigencia
   tipo_patron?: '7x7' | 'CONTINUO';
   invertir_ciclo?: boolean; // Inversión de paridad (cambio de ciclo)
   division_mt?: boolean; // Activar división M/T si hay >= min_agentes
@@ -137,16 +166,6 @@ export interface HorarioTramo {
 
 export type HorariosSemana = Record<DiaSemana, HorarioTramo>;
 
-export interface JornadaEspecial {
-  id: string;
-  nombre: string;
-  tipo_alternancia: 'SEMANAL' | 'FIJA';
-  dias_fijos?: number[]; // 0: Dom, 1: Lun, 2: Mar, ... 6: Sab
-  dias_semana_a?: number[];
-  dias_semana_b?: number[];
-  turno_base: 'M' | 'T' | 'N' | 'AUTO_REFUERZO';
-}
-
 export interface ConfiguracionAnual {
   año: string;
   horarios_base: {
@@ -158,12 +177,12 @@ export interface ConfiguracionAnual {
     T: HorariosSemana;
     N: HorariosSemana;
   };
+  catalogo_ciclos?: DefinicionCiclo[];
   festivos_detallados?: FestivoAnual[];
   festivos: string[]; // YYYY-MM-DD para retrocompatibilidad
   dias_sin_servicio_detallados?: DiaSinServicio[];
   dias_sin_servicio: string[]; // YYYY-MM-DD para retrocompatibilidad
   plan_vacaciones?: PlanVacacionesGrupo[];
-  jornadas_especiales?: JornadaEspecial[];
   reglas_turnos: {
     min_agentes_division_mt: number; // Por defecto 4
     turno_defecto_sin_division: 'M' | 'T'; // Por defecto 'M' (retrocompatibilidad)
@@ -204,6 +223,7 @@ export interface AusenciaJustificada {
 export interface Grupo {
   id?: string;
   nombre: string;
+  id_ciclo?: string; // ID del ciclo en catalogo_ciclos (por defecto '7x7_grupo')
   patron_inicio: string; // YYYY-MM-DD for the reference start date of the 7x7 pattern (start of 7 working days)
   fecha_cambio_ciclo?: string; // YYYY-MM-DD
   cambio_ciclo_activo?: boolean;
@@ -218,11 +238,15 @@ export interface TurnoImportado {
   turnos: Record<string, string>; // Mapa de día (DD) a turno (ej. "01": "M", "02": "L", "15": "F")
 }
 
-export interface ModificacionTurno {
+export interface EscenarioSimulacion {
   id?: string;
-  id_agente: string;
-  fecha: string; // YYYY-MM-DD
-  turno: 'M' | 'T' | 'N' | 'L'; // Turno asignado manualmente (o L de Libre si descansan)
-  motivo_tipo: 'voluntario_companeros' | 'necesidades_servicio' | 'ayuntamiento' | 'otro';
-  observaciones?: string;
+  nombre: string;
+  descripcion?: string;
+  anio: number;
+  actualizado_el: string; // ISO string
+  agentes: Agente[];
+  grupos: Grupo[];
+  config: ConfiguracionAnual;
+  ausencias: AusenciaJustificada[];
+  turnosImportados: TurnoImportado[];
 }

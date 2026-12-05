@@ -1,48 +1,17 @@
 # Estado del Proyecto - Cuadrante PL
 
-**Fecha de actualización:** 13 de septiembre de 2026  
-**Proyecto Firebase:** `cuadrantepl`  
-**URL de producción:** [https://cuadrantepl.web.app](https://cuadrantepl.web.app)  
+## Logros de esta sesión
+- **Documentación y Contexto Persistente (`SPEC.md`, `AGENTS.md`, `tasks/plan.md`, `tasks/todo.md`)**: Documentadas todas las reglas operativas reales de Jefatura, jerarquía de 5 niveles y arquitectura del motor único.
+- **Motor Único Centralizado (`src/lib/scheduleEngine.ts`)**:
+  - Jerarquía estricta de 5 niveles: Nivel 1 (Edición manual/Excel aislada por casilla sin mover turnos de compañeros) → Nivel 2 (Bajas/Comisiones/Excedencias de Plantilla y Ausencias) → Nivel 3 (Días/rangos sin servicio) → Nivel 4 (Vacaciones de verano y cobertura) → Nivel 5 (Ciclo base + reparto dinámico M/T).
+  - Regla de 3 efectivos sin división (y festivos, sábados y domingos `< 4` efectivos): siempre en turno de **Tarde (`T`)**, nunca 3 en Mañana.
+  - Cálculo de horas ordinarias, horas extras (`h` y `€`) y **Control de Festivos Oficiales** (trabajados vs. coincidentes con libranza semanal).
+- **Catálogo Unificado de Ciclos Editables (`src/components/GestorCiclos.tsx`)**: Edición completa de los ciclos base (`Ciclo 7x7 Policial`, `Fijo de Mañana`, `Fijo de Tarde` — festivos, sábados, domingos, cómputo M/T) y creación libre de nuevos ciclos (`6x4` AUTO, `6x6`, `5x5`, `4x4`, `Q5`, secuencias).
+- **Plantilla y Situaciones Especiales (`src/pages/Plantilla.tsx`)**: CRUD completo de Grupos Policiales, asignación libre de ciclo y turno preferente (`M`/`T`/`N`) por efectivo, exención individual de cambio de ciclo (`Semanas Fijas`), overrides individuales de festivos/fines de semana, asignaciones temporales acotadas por fechas, saldos anuales y columna de **Extras anuales (`h / €`)**.
+- **Laboratorio de Simulaciones (`src/pages/Simulador.tsx`)**: Entorno aislado en Firestore (`simulaciones`) para preparar calendarios futuros (ej. 2027) con botón **Contraponer Grupos (Sin Huecos)**, fila de cobertura diaria `M/T` y horas ordinarias mensuales.
+- **Panel Resumen (`src/pages/Dashboard.tsx`) y Cuadrante (`src/pages/Cuadrante.tsx`)**: Vista limpia centrada en el desglose anual por efectivo, control de festivos trabajados vs. en libranza con scroll completo, exportación para Intervención, menú lateral plegable y `H. Ord.` / `Extras Mes (h/€)`.
 
----
-
-## 🏆 Logros de esta Sesión
-
-1. **Corrección de Cobertura de Vacaciones en Meses Especiales (`division_semanal_vacaciones`):**
-   - Se rediseñó la lógica de asignación de turnos durante la cobertura cruzada de vacaciones entre grupos (`getTurnoAgente` en `Cuadrante.tsx` y `getTurnoAgenteFecha` en `calculoHoras.ts`).
-   - La asignación del turno ya no depende de la configuración explícita de parejas en la interfaz (que podía ser ambigua si los agentes estaban asignados a ambas listas), sino de la **semana del mes**:
-     - Semanas 1 y 3 (días 1–7 y 15–21): Turno natural (`turno_semana_natural`).
-     - Semanas 2 y 4 (días 8–14 y 22+): Turno de cobertura (`turno_semana_cobertura`).
-   - Garantiza total coherencia entre el Cuadrante visual y el Cómputo Anual de Horas ante cualquier configuración de parejas.
-
-2. **Corrección crítica: Días Sin Servicio Ordinario (Cuadrante.tsx):**
-   - Reemplazado el stub de `getDiaSinServicioDetalle` por la implementación real con soporte de rangos (`fecha_fin`) y retrocompatibilidad con `dias_sin_servicio[]`.
-   - Visualización clara en el header (ámbar) y celdas de agentes (`CS` - Cobertura Sin Servicio con fondo ámbar oscuro).
-
-3. **Jerarquía y coherencia de estado administrativo entre módulos:**
-   - Unificada la fuente de verdad mediante `periodos_estado` (definido en Plantilla):
-     - **Comisión de Servicio (CS):** fondo violeta `bg-violet-500/20`.
-     - **Excedencia (EX):** fondo gris oscuro `bg-slate-700/40`.
-     - **Baja Médica (IT):** fondo rojo oscuro `bg-rose-700/25`.
-   - Se respeta la jerarquía máxima sobre turnos ordinarios o ausencias puntuales tanto en el Cuadrante como en el Cómputo Anual.
-
-4. **Despliegue y Verificación en Producción:**
-   - Compilado sin errores de TypeScript.
-   - Desplegado en Firebase Hosting ([https://cuadrantepl.web.app](https://cuadrantepl.web.app)).
-   - Repositorio Git sincronizado en la rama `main`.
-
----
-
-## 📌 Tareas Pendientes para la Próxima Sesión
-
-1. **Limpieza de registros huérfanos en `ausencias_justificadas`:**
-   - Revisar si existen registros antiguos con `tipo: 'EX'` o `tipo: 'CS'` redundantes con respecto a `periodos_estado` para depurarlos.
-2. **Personalización de Jornada Anual por Agente / Categoría:**
-   - Permitir asignar jornadas de referencia específicas por agente para reducciones de jornada o acuerdos particulares.
-3. **Gráficos Estadísticos Avanzados:**
-   - Añadir visualizaciones gráficas de la distribución de turnos y cómputo mensual en la vista de Cómputo Anual.
-4. **Gestión de Roles y Permisos:**
-   - Restringir la edición de configuraciones y cuadrantes según el rol de usuario.
-
----
-*Entorno sincronizado y guardado de forma segura.*
+## Tareas pendientes para la próxima sesión
+1. **Optimización visual del apartado Simulador (`src/pages/Simulador.tsx`)**: Compactar bloques y aprovechar mejor el ancho/alto de pantalla en las sub-pestañas de reglas y cuadrante simulado.
+2. **Seguridad en Firestore (`firestore.rules`)**: Restringir lectura y escritura exclusivamente al correo administrador autorizado.
+3. **Despliegue a Producción (`firebase deploy`)**: Compilar (`npm run build`) y publicar en Firebase Hosting una vez validados todos los ajustes en `localhost:3000`.
