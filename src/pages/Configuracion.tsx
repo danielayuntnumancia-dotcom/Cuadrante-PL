@@ -1,11 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { doc, getDoc, setDoc, getDocs, collection, updateDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { useFeedback } from '../components/ui/feedback';
 import { ConfiguracionAnual, DefinicionCiclo, FestivoAnual, DiaSinServicio, PlanVacacionesGrupo, DistribucionCoberturaVacaciones, Grupo, VigenciaCuadrante, DiaSemana, TipoTurno, HorariosSemana, Agente } from '../types';
 import { Save, Calendar, Clock, SunMedium, Users, Plus, Trash2, ShieldAlert, CheckCircle2, History, ArrowLeftRight, Copy, Check, Repeat } from 'lucide-react';
 import GestorCiclos from '../components/GestorCiclos';
-import { obtenerCatalogoCiclos } from '../lib/scheduleEngine';
-import { format, parseISO, eachDayOfInterval, differenceInCalendarDays } from 'date-fns';
+import TabVigenciasConfig from '../components/configuracion/TabVigenciasConfig';
+import { getVigenciaActiva, isInversionCicloActivaEnFecha, obtenerCatalogoCiclos, toFechaISO } from '../lib/scheduleEngine';
+import { addDays, format, parseISO, eachDayOfInterval, differenceInCalendarDays } from 'date-fns';
 
 export const DIAS_SEMANA: { key: DiaSemana; label: string; abrev: string; isFinDeSemana?: boolean }[] = [
   { key: 'lunes', label: 'Lunes', abrev: 'L' },
@@ -106,7 +108,15 @@ const defaultConfig: ConfiguracionAnual = {
 };
 
 export default function Configuracion() {
+  const { toast } = useFeedback();
   const [config, setConfig] = useState<ConfiguracionAnual>(defaultConfig);
+  const [anioSeleccionado, setAnioSeleccionado] = useState<string>(new Date().getFullYear().toString());
+  const [aniosDisponibles, setAniosDisponibles] = useState<string[]>([
+    new Date().getFullYear().toString(),
+    String(new Date().getFullYear() + 1),
+  ]);
+  const [aniosGuardados, setAniosGuardados] = useState<Set<string>>(new Set());
+  const [baseConfig, setBaseConfig] = useState<ConfiguracionAnual | null>(null);
   const [grupos, setGrupos] = useState<Grupo[]>([]);
   const [agentes, setAgentes] = useState<Agente[]>([]);
   const [loading, setLoading] = useState(true);
@@ -130,18 +140,56 @@ export default function Configuracion() {
   const [vigenciaDivisionMT, setVigenciaDivisionMT] = useState(true);
   const [vigenciaRotacionInvertida, setVigenciaRotacionInvertida] = useState(false);
 
+  const normalizarConfig = (data: ConfiguracionAnual, anioObj: string): ConfiguracionAnual => {
+    const festivosDetallados = (
+      data.festivos_detallados ||
+      (data.festivos || []).map((f) => ({ fecha: f, nombre: 'Festivo Oficial' }))
+    )
+      .slice()
+      .sort((a, b) => a.fecha.localeCompare(b.fecha));
+
+    const diasSinServicioDetallados = (
+      data.dias_sin_servicio_detallados ||
+      (data.dias_sin_servicio || []).map((d) => ({
+        fecha: d,
+        motivo: 'Sin Servicio Ordinario',
+      }))
+    )
+      .slice()
+      .sort((a, b) => a.fecha.localeCompare(b.fecha));
+
+    const reglasTurnos = {
+      min_agentes_division_mt: data.reglas_turnos?.min_agentes_division_mt ?? 4,
+      turno_defecto_sin_division: data.reglas_turnos?.turno_defecto_sin_division ?? 'M',
+      turnos_dias_sin_division:
+        data.reglas_turnos?.turnos_dias_sin_division || defaultTurnosDiasSinDivision(),
+      division_semanal_vacaciones: data.reglas_turnos?.division_semanal_vacaciones ?? true,
+    };
+    const horariosTurnos = data.horarios_turnos || defaultHorariosTurno();
+
+    return {
+      ...defaultConfig,
+      ...data,
+      año: anioObj,
+      horarios_turnos: horariosTurnos,
+      festivos_detallados: festivosDetallados,
+      dias_sin_servicio_detallados: diasSinServicioDetallados,
+      reglas_turnos: reglasTurnos,
+    };
+  };
+
   useEffect(() => {
     async function load() {
       setLoading(true);
       try {
-        const [docSnap, gruposSnap, agentesSnap] = await Promise.all([
-          getDoc(doc(db, 'configuracion', 'anual')),
+        const [allConfigsSnap, gruposSnap, agentesSnap] = await Promise.all([
+          getDocs(collection(db, 'configuracion')),
           getDocs(collection(db, 'grupos')),
-          getDocs(collection(db, 'agentes'))
+          getDocs(collection(db, 'agentes')),
         ]);
 
-        const loadedGrupos = gruposSnap.docs.map(d => ({ ...d.data(), id: d.id } as Grupo));
-        const loadedAgentes = agentesSnap.docs.map(d => ({ ...d.data(), id: d.id } as Agente));
+        const loadedGrupos = gruposSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Grupo));
+        const loadedAgentes = agentesSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Agente));
         setGrupos(loadedGrupos);
         setAgentes(loadedAgentes);
 
@@ -149,45 +197,59 @@ export default function Configuracion() {
           setVigenciaGrupoId(loadedGrupos[0].id || '');
         }
 
-        if (docSnap.exists()) {
-          const data = docSnap.data() as ConfiguracionAnual;
-          // Migración o valores por defecto y ordenación cronológica
-          const festivosDetallados = (data.festivos_detallados || (data.festivos || []).map(f => ({ fecha: f, nombre: 'Festivo Oficial' })))
-            .slice()
-            .sort((a, b) => a.fecha.localeCompare(b.fecha));
+        const docsMap = new Map<string, ConfiguracionAnual>();
+        allConfigsSnap.docs.forEach((d) => {
+          docsMap.set(d.id, d.data() as ConfiguracionAnual);
+        });
 
-          const diasSinServicioDetallados = (data.dias_sin_servicio_detallados || (data.dias_sin_servicio || []).map(d => ({ fecha: d, motivo: 'Sin Servicio Ordinario' })))
-            .slice()
-            .sort((a, b) => a.fecha.localeCompare(b.fecha));
+        const baseDoc = docsMap.get('anual');
+        const anioBase = baseDoc?.año || new Date().getFullYear().toString();
+        const guardados = new Set<string>();
+        const listaAnios = new Set<string>([
+          anioBase,
+          String(Number(anioBase) + 1),
+        ]);
 
-          const reglasTurnos = {
-            min_agentes_division_mt: data.reglas_turnos?.min_agentes_division_mt ?? 4,
-            turno_defecto_sin_division: data.reglas_turnos?.turno_defecto_sin_division ?? 'M',
-            turnos_dias_sin_division: data.reglas_turnos?.turnos_dias_sin_division || defaultTurnosDiasSinDivision(),
-            division_semanal_vacaciones: data.reglas_turnos?.division_semanal_vacaciones ?? true
-          };
-          const horariosTurnos = data.horarios_turnos || defaultHorariosTurno();
-          
-          setConfig({
-            ...defaultConfig,
-            ...data,
-            horarios_turnos: horariosTurnos,
-            festivos_detallados: festivosDetallados,
-            dias_sin_servicio_detallados: diasSinServicioDetallados,
-            reglas_turnos: reglasTurnos
-          });
+        if (baseDoc) {
+          guardados.add(anioBase);
+          setBaseConfig(normalizarConfig(baseDoc, anioBase));
+        }
+
+        docsMap.forEach((_, idDoc) => {
+          if (idDoc.startsWith('anual_')) {
+            const y = idDoc.replace('anual_', '');
+            if (y) {
+              guardados.add(y);
+              listaAnios.add(y);
+            }
+          }
+        });
+
+        setAniosGuardados(guardados);
+        setAniosDisponibles(Array.from(listaAnios).sort());
+        setAnioSeleccionado(anioBase);
+
+        const docInicial = docsMap.get(`anual_${anioBase}`) || baseDoc;
+        if (docInicial) {
+          setConfig(normalizarConfig(docInicial, anioBase));
         } else {
-          const festivosDef = festivosNacionalesPorDefecto(defaultConfig.año).slice().sort((a, b) => a.fecha.localeCompare(b.fecha));
+          const festivosDef = festivosNacionalesPorDefecto(anioBase)
+            .slice()
+            .sort((a, b) => a.fecha.localeCompare(b.fecha));
           const inicial = {
             ...defaultConfig,
+            año: anioBase,
             festivos_detallados: festivosDef,
-            festivos: festivosDef.map(f => f.fecha)
+            festivos: festivosDef.map((f) => f.fecha),
           };
           await setDoc(doc(db, 'configuracion', 'anual'), inicial);
+          await setDoc(doc(db, 'configuracion', `anual_${anioBase}`), inicial);
           setConfig(inicial);
+          setBaseConfig(inicial);
+          setAniosGuardados(new Set([anioBase]));
         }
       } catch (error) {
-        console.error("Error cargando configuración:", error);
+        console.error('Error cargando configuración:', error);
       } finally {
         setLoading(false);
       }
@@ -195,61 +257,88 @@ export default function Configuracion() {
     load();
   }, []);
 
+  const handleCambiarAnioConfig = async (nuevoAnio: string) => {
+    setAnioSeleccionado(nuevoAnio);
+    const snap = await getDoc(doc(db, 'configuracion', `anual_${nuevoAnio}`));
+    if (snap.exists()) {
+      setConfig(normalizarConfig(snap.data() as ConfiguracionAnual, nuevoAnio));
+      return;
+    }
+    // Año aún no guardado: inicializar plantilla limpia heredando horarios, tarifas, ciclos y reglas
+    const plantilla = baseConfig || config;
+    const festivosAdaptados = festivosNacionalesPorDefecto(nuevoAnio)
+      .slice()
+      .sort((a, b) => a.fecha.localeCompare(b.fecha));
+    setConfig({
+      ...JSON.parse(JSON.stringify(plantilla)),
+      año: nuevoAnio,
+      festivos_detallados: festivosAdaptados,
+      festivos: festivosAdaptados.map((f) => f.fecha),
+      dias_sin_servicio_detallados: [],
+      dias_sin_servicio: [],
+    });
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      // Ordenar listas cronológicamente antes de persistir
-      const festivosOrdenados = [...(config.festivos_detallados || [])].sort((a, b) => a.fecha.localeCompare(b.fecha));
-      const diasSinServicioOrdenados = [...(config.dias_sin_servicio_detallados || [])].sort((a, b) => a.fecha.localeCompare(b.fecha));
+      const festivosOrdenados = [...(config.festivos_detallados || [])].sort((a, b) =>
+        a.fecha.localeCompare(b.fecha)
+      );
+      const diasSinServicioOrdenados = [...(config.dias_sin_servicio_detallados || [])].sort(
+        (a, b) => a.fecha.localeCompare(b.fecha)
+      );
 
-      // Normalizar arrays de string para consultas directas
-      const festivosStrings = festivosOrdenados.map(f => f.fecha);
-      
+      const festivosStrings = festivosOrdenados.map((f) => f.fecha);
+
       const diasSinServicioStrings: string[] = [];
-      diasSinServicioOrdenados.forEach(d => {
+      diasSinServicioOrdenados.forEach((d) => {
         if (d.fecha_fin && d.fecha_fin > d.fecha) {
           try {
             const interval = eachDayOfInterval({
               start: parseISO(d.fecha),
-              end: parseISO(d.fecha_fin)
+              end: parseISO(d.fecha_fin),
             });
-            interval.forEach(dia => {
+            interval.forEach((dia) => {
               const str = format(dia, 'yyyy-MM-dd');
               if (!diasSinServicioStrings.includes(str)) {
                 diasSinServicioStrings.push(str);
               }
             });
           } catch {
-            if (!diasSinServicioStrings.includes(d.fecha)) diasSinServicioStrings.push(d.fecha);
+            if (!diasSinServicioStrings.includes(d.fecha))
+              diasSinServicioStrings.push(d.fecha);
           }
         } else {
-          if (!diasSinServicioStrings.includes(d.fecha)) diasSinServicioStrings.push(d.fecha);
+          if (!diasSinServicioStrings.includes(d.fecha))
+            diasSinServicioStrings.push(d.fecha);
         }
       });
 
       const configToSave: ConfiguracionAnual = {
         ...config,
+        año: anioSeleccionado,
         festivos_detallados: festivosOrdenados,
         dias_sin_servicio_detallados: diasSinServicioOrdenados,
         festivos: festivosStrings,
-        dias_sin_servicio: diasSinServicioStrings
+        dias_sin_servicio: diasSinServicioStrings,
       };
 
-      // Sanitizar para asegurar que no se envíen campos undefined a Firestore
       const cleanData = JSON.parse(JSON.stringify(configToSave));
 
-      await setDoc(doc(db, 'configuracion', 'anual'), cleanData);
-      setConfig(prev => ({
-        ...prev,
-        festivos_detallados: festivosOrdenados,
-        dias_sin_servicio_detallados: diasSinServicioOrdenados,
-        festivos: festivosStrings,
-        dias_sin_servicio: diasSinServicioStrings
-      }));
-      alert("Configuración guardada correctamente");
+      await setDoc(doc(db, 'configuracion', `anual_${anioSeleccionado}`), cleanData);
+      const anioBaseActual = baseConfig?.año || new Date().getFullYear().toString();
+      if (anioSeleccionado === anioBaseActual) {
+        await setDoc(doc(db, 'configuracion', 'anual'), cleanData);
+        setBaseConfig(configToSave);
+      }
+
+      setAniosGuardados((prev) => new Set(prev).add(anioSeleccionado));
+      setConfig(configToSave);
+      toast.success(`Configuración de ${anioSeleccionado} guardada correctamente`);
     } catch (err: any) {
-      console.error("Error al guardar:", err);
-      alert("Error al guardar la configuración: " + (err?.message || ""));
+      console.error('Error al guardar:', err);
+      toast.error('Error al guardar la configuración: ' + (err?.message || ''));
     } finally {
       setSaving(false);
     }
@@ -422,11 +511,16 @@ export default function Configuracion() {
   const autoSavePlanVacaciones = async (planActualizado: PlanVacacionesGrupo[]) => {
     try {
       const cleanPlan = JSON.parse(JSON.stringify(planActualizado));
-      await updateDoc(doc(db, 'configuracion', 'anual'), {
-        plan_vacaciones: cleanPlan
-      });
+      await setDoc(
+        doc(db, 'configuracion', `anual_${anioSeleccionado}`),
+        { plan_vacaciones: cleanPlan },
+        { merge: true }
+      );
+      if (anioSeleccionado === (baseConfig?.año || new Date().getFullYear().toString())) {
+        await setDoc(doc(db, 'configuracion', 'anual'), { plan_vacaciones: cleanPlan }, { merge: true });
+      }
     } catch (err) {
-      console.error("Error al autoguardar plan_vacaciones:", err);
+      console.error('Error al autoguardar plan_vacaciones:', err);
     }
   };
 
@@ -535,10 +629,10 @@ export default function Configuracion() {
       setGrupos(prev => prev.map(item => item.id === g.id ? { ...item, vigencias: lista } : item));
       setVigenciaFechaDesde('');
       setVigenciaDescripcion('');
-      alert("Vigencia temporal añadida al grupo");
+      toast.success('Vigencia temporal añadida al grupo');
     } catch (err) {
       console.error("Error guardando vigencia:", err);
-      alert("Error al añadir la vigencia");
+      toast.error('Error al añadir la vigencia');
     }
   };
 
@@ -552,9 +646,10 @@ export default function Configuracion() {
         vigencias: lista
       });
       setGrupos(prev => prev.map(item => item.id === g.id ? { ...item, vigencias: lista } : item));
+      toast.success('Vigencia eliminada.');
     } catch (err) {
       console.error(err);
-      alert("Error al eliminar vigencia");
+      toast.error('Error al eliminar vigencia');
     }
   };
 
@@ -567,8 +662,8 @@ export default function Configuracion() {
       {/* Cabecera */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 className="text-sm font-bold text-slate-100 uppercase tracking-widest">Configuración del Cuadrante y Calendario</h1>
-          <p className="text-[10px] font-mono text-slate-500 mt-0.5">Parámetros generales, matriz de tarifas, festivos oficiales y vigencias de turnos</p>
+          <h1 className="text-sm font-bold text-slate-100 uppercase tracking-widest">Configuración del Cuadrante y Calendario ({anioSeleccionado})</h1>
+          <p className="text-[10px] font-mono text-slate-500 mt-0.5">Parámetros generales, matriz de tarifas, festivos oficiales y vigencias independientes por año</p>
         </div>
         <button
           onClick={handleSave}
@@ -576,8 +671,60 @@ export default function Configuracion() {
           className="bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-bold uppercase tracking-widest px-4 py-2 rounded flex items-center gap-2 transition-colors disabled:opacity-50 shadow-lg shadow-indigo-600/20"
         >
           <Save size={14} />
-          {saving ? 'Guardando...' : 'Guardar Todo'}
+          {saving ? 'Guardando...' : `Guardar Año ${anioSeleccionado}`}
         </button>
+      </div>
+
+      {/* Selector de Año de Planificación (2026 / 2027 / ...) */}
+      <div className="bg-slate-900/60 border border-slate-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-3 font-mono text-[11px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mr-1">
+            Año a Configurar:
+          </span>
+          {aniosDisponibles.map((y) => {
+            const activo = y === anioSeleccionado;
+            const guardado = aniosGuardados.has(y);
+            return (
+              <button
+                key={y}
+                type="button"
+                onClick={() => handleCambiarAnioConfig(y)}
+                className={`px-3 py-1.5 rounded border text-[11px] font-bold flex items-center gap-1.5 transition-colors ${
+                  activo
+                    ? 'bg-indigo-600 text-white border-indigo-400'
+                    : 'bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700'
+                }`}
+              >
+                <span>{y}</span>
+                {!guardado && (
+                  <span className="text-[8px] px-1 rounded bg-amber-500/25 text-amber-300 border border-amber-500/40">
+                    BORRADOR
+                  </span>
+                )}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              const ultimo = Math.max(...aniosDisponibles.map((y) => Number(y) || 2026));
+              const sig = String(ultimo + 1);
+              if (!aniosDisponibles.includes(sig)) {
+                setAniosDisponibles((prev) => [...prev, sig].sort());
+              }
+              handleCambiarAnioConfig(sig);
+            }}
+            className="px-2.5 py-1.5 rounded border border-dashed border-slate-700 text-slate-400 hover:text-indigo-300 hover:border-indigo-500/50 text-[10px] font-bold"
+          >
+            + Añadir Año
+          </button>
+        </div>
+
+        {!aniosGuardados.has(anioSeleccionado) && (
+          <span className="text-[10px] text-amber-300">
+            Año {anioSeleccionado} inicializado con festivos base — pulsa <strong>Guardar Año {anioSeleccionado}</strong> para grabarlo.
+          </span>
+        )}
       </div>
 
       {/* Pestañas de Navegación */}
@@ -630,13 +777,75 @@ export default function Configuracion() {
           </div>
           <GestorCiclos
             ciclos={obtenerCatalogoCiclos(config)}
+            anioLabel={anioSeleccionado}
+            cicloActivoAnioId={(() => {
+              const fechaRef = `${anioSeleccionado}-01-01`;
+              const ids = grupos.map((g) => {
+                const v = (g.vigencias || []).find((x) => x.fecha_desde === fechaRef && x.id_ciclo);
+                return v?.id_ciclo || g.id_ciclo || '7x7_grupo';
+              });
+              const unicos = Array.from(new Set<string>(ids));
+              return unicos.length === 1 ? unicos[0] : undefined;
+            })()}
+            onActivarParaAnio={async (ciclo) => {
+              try {
+                const fechaDesdeAnual = `${anioSeleccionado}-01-01`;
+                const fechaFinMesAnterior = toFechaISO(addDays(parseISO(fechaDesdeAnual), -1));
+                const esAnioBase =
+                  anioSeleccionado === (baseConfig?.año || new Date().getFullYear().toString());
+                const gruposActualizados = await Promise.all(
+                  grupos.map(async (g) => {
+                    if (!g.id) return g;
+                    const vigenciasSinAnio = (g.vigencias || []).filter(
+                      (v) => v.fecha_desde !== fechaDesdeAnual
+                    );
+                    const vigAnterior = getVigenciaActiva(g, fechaFinMesAnterior);
+                    const invertirHeredado = isInversionCicloActivaEnFecha(g, fechaFinMesAnterior);
+                    const rotacionHeredada =
+                      vigAnterior?.rotacion_mt_invertida ?? g.rotacion_mt_invertida ?? false;
+                    const nuevaVig: VigenciaCuadrante = {
+                      id: `vig_ciclo_${anioSeleccionado}`,
+                      fecha_desde: fechaDesdeAnual,
+                      descripcion: `Ciclo ${ciclo.nombre} (${anioSeleccionado})`,
+                      invertir_ciclo: invertirHeredado,
+                      division_mt: vigAnterior?.division_mt ?? true,
+                      rotacion_mt_invertida: rotacionHeredada,
+                      id_ciclo: ciclo.id,
+                    };
+                    const nuevasVigencias = [...vigenciasSinAnio, nuevaVig].sort((a, b) =>
+                      a.fecha_desde.localeCompare(b.fecha_desde)
+                    );
+                    const patch: Record<string, any> = { vigencias: nuevasVigencias };
+                    if (esAnioBase) patch.id_ciclo = ciclo.id;
+                    await updateDoc(doc(db, 'grupos', g.id), patch);
+                    return {
+                      ...g,
+                      vigencias: nuevasVigencias,
+                      ...(esAnioBase ? { id_ciclo: ciclo.id } : {}),
+                    };
+                  })
+                );
+                setGrupos(gruposActualizados);
+                toast.success(
+                  `Ciclo "${ciclo.nombre}" establecido como activo para ${anioSeleccionado}.`
+                );
+              } catch (err) {
+                console.error('Error activando ciclo:', err);
+                toast.error('No se pudo activar el ciclo en los grupos.');
+              }
+            }}
             onChange={async (nuevos: DefinicionCiclo[]) => {
               setConfig((prev) => ({ ...prev, catalogo_ciclos: nuevos }));
               try {
                 const clean = JSON.parse(JSON.stringify(nuevos));
-                await updateDoc(doc(db, 'configuracion', 'anual'), {
-                  catalogo_ciclos: clean,
-                });
+                await setDoc(
+                  doc(db, 'configuracion', `anual_${anioSeleccionado}`),
+                  { catalogo_ciclos: clean },
+                  { merge: true }
+                );
+                if (anioSeleccionado === (baseConfig?.año || new Date().getFullYear().toString())) {
+                  await setDoc(doc(db, 'configuracion', 'anual'), { catalogo_ciclos: clean }, { merge: true });
+                }
               } catch (err) {
                 console.error('Error autoguardando catálogo de ciclos:', err);
               }
@@ -920,13 +1129,46 @@ export default function Configuracion() {
                   </tr>
                 </thead>
                 <tbody>
-                  {[...(config.festivos_detallados || [])].sort((a, b) => a.fecha.localeCompare(b.fecha)).map((festivo, index) => (
-                    <tr key={festivo.id || `${festivo.fecha}-${index}`} className="border-b border-slate-800/50 hover:bg-rose-500/5">
-                      <td className="px-3 py-2 text-slate-600">{index + 1}</td>
-                      <td className="px-3 py-2 text-rose-400 font-bold">{formatFechaVisual(festivo.fecha)}</td>
-                      <td className="px-3 py-2 text-slate-300">{festivo.nombre}</td>
-                      <td className="px-3 py-2 text-right">
+                  {(config.festivos_detallados || []).map((festivo, index) => (
+                    <tr key={festivo.id || `festivo-${index}`} className="border-b border-slate-800/50 hover:bg-rose-500/5">
+                      <td className="px-3 py-1.5 text-slate-500">{index + 1}</td>
+                      <td className="px-2 py-1.5">
+                        <input
+                          type="date"
+                          aria-label={`Fecha festivo ${index + 1}`}
+                          value={festivo.fecha}
+                          onChange={(e) => {
+                            const nuevaFecha = e.target.value;
+                            setConfig((prev) => ({
+                              ...prev,
+                              festivos_detallados: (prev.festivos_detallados || []).map((f, i) =>
+                                i === index ? { ...f, fecha: nuevaFecha } : f
+                              ),
+                            }));
+                          }}
+                          className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-rose-300 font-bold outline-none focus:border-rose-500 [color-scheme:dark]"
+                        />
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <input
+                          type="text"
+                          aria-label={`Nombre festivo ${index + 1}`}
+                          value={festivo.nombre}
+                          onChange={(e) => {
+                            const nuevoNombre = e.target.value;
+                            setConfig((prev) => ({
+                              ...prev,
+                              festivos_detallados: (prev.festivos_detallados || []).map((f, i) =>
+                                i === index ? { ...f, nombre: nuevoNombre } : f
+                              ),
+                            }));
+                          }}
+                          className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-slate-200 outline-none focus:border-rose-500"
+                        />
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
                         <button 
+                          type="button"
                           onClick={() => handleRemoveFestivo(festivo)}
                           className="text-slate-500 hover:text-rose-400 p-1 transition-colors"
                           title="Eliminar festivo"
@@ -1039,14 +1281,15 @@ export default function Configuracion() {
               <table className="w-full text-left font-mono text-[11px] border-collapse">
                 <thead className="bg-slate-900 border-b border-slate-800 text-slate-500">
                   <tr>
-                    <th className="px-3 py-2 font-normal tracking-widest w-52">FECHA / PERÍODO (DD/MM/AAAA)</th>
+                    <th className="px-3 py-2 font-normal tracking-widest">FECHA INICIO</th>
+                    <th className="px-3 py-2 font-normal tracking-widest">FECHA FIN (OPCIONAL)</th>
                     <th className="px-3 py-2 font-normal tracking-widest">MOTIVO / EVENTO</th>
-                    <th className="px-3 py-2 font-normal tracking-widest text-right w-20">ACCIÓN</th>
+                    <th className="px-3 py-2 font-normal tracking-widest text-right w-16">ACCIÓN</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {[...(config.dias_sin_servicio_detallados || [])].sort((a, b) => a.fecha.localeCompare(b.fecha)).map((dia, index) => {
-                    const esRango = dia.fecha_fin && dia.fecha_fin !== dia.fecha;
+                  {(config.dias_sin_servicio_detallados || []).map((dia, index) => {
+                    const esRango = dia.fecha_fin && dia.fecha_fin > dia.fecha;
                     let diasCount = 1;
                     if (esRango) {
                       try {
@@ -1057,24 +1300,74 @@ export default function Configuracion() {
                     }
 
                     return (
-                      <tr key={dia.id || `${dia.fecha}-${index}`} className="border-b border-slate-800/50 hover:bg-amber-500/5">
-                        <td className="px-3 py-2 text-amber-400 font-bold">
-                          {esRango ? (
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span>{formatFechaVisual(dia.fecha)}</span>
-                              <span className="text-slate-500">→</span>
-                              <span>{formatFechaVisual(dia.fecha_fin)}</span>
-                              <span className="text-[9px] font-mono px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                {diasCount} {diasCount === 1 ? 'día' : 'días'}
-                              </span>
-                            </div>
-                          ) : (
-                            <span>{formatFechaVisual(dia.fecha)}</span>
-                          )}
+                      <tr key={dia.id || `sinserv-${index}`} className="border-b border-slate-800/50 hover:bg-amber-500/5">
+                        <td className="px-2 py-1.5">
+                          <input
+                            type="date"
+                            aria-label={`Fecha inicio sin servicio ${index + 1}`}
+                            value={dia.fecha}
+                            onChange={(e) => {
+                              const nuevaFecha = e.target.value;
+                              setConfig((prev) => ({
+                                ...prev,
+                                dias_sin_servicio_detallados: (prev.dias_sin_servicio_detallados || []).map((d, i) =>
+                                  i === index ? { ...d, fecha: nuevaFecha } : d
+                                ),
+                              }));
+                            }}
+                            className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-amber-300 font-bold outline-none focus:border-amber-500 [color-scheme:dark]"
+                          />
                         </td>
-                        <td className="px-3 py-2 text-slate-300">{dia.motivo}</td>
-                        <td className="px-3 py-2 text-right">
+                        <td className="px-2 py-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="date"
+                              aria-label={`Fecha fin sin servicio ${index + 1}`}
+                              min={dia.fecha}
+                              value={dia.fecha_fin || ''}
+                              onChange={(e) => {
+                                const nuevaFin = e.target.value;
+                                setConfig((prev) => ({
+                                  ...prev,
+                                  dias_sin_servicio_detallados: (prev.dias_sin_servicio_detallados || []).map((d, i) => {
+                                    if (i !== index) return d;
+                                    if (!nuevaFin) {
+                                      const { fecha_fin: _omit, ...resto } = d;
+                                      return resto;
+                                    }
+                                    return { ...d, fecha_fin: nuevaFin };
+                                  }),
+                                }));
+                              }}
+                              className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-slate-300 outline-none focus:border-amber-500 [color-scheme:dark]"
+                            />
+                            {esRango && (
+                              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 whitespace-nowrap">
+                                {diasCount}d
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <input
+                            type="text"
+                            aria-label={`Motivo sin servicio ${index + 1}`}
+                            value={dia.motivo}
+                            onChange={(e) => {
+                              const nuevoMotivo = e.target.value;
+                              setConfig((prev) => ({
+                                ...prev,
+                                dias_sin_servicio_detallados: (prev.dias_sin_servicio_detallados || []).map((d, i) =>
+                                  i === index ? { ...d, motivo: nuevoMotivo } : d
+                                ),
+                              }));
+                            }}
+                            className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] font-mono text-slate-200 outline-none focus:border-amber-500"
+                          />
+                        </td>
+                        <td className="px-3 py-1.5 text-right">
                           <button 
+                            type="button"
                             onClick={() => handleRemoveDiaSinServicio(dia)}
                             className="text-slate-500 hover:text-rose-400 p-1 transition-colors"
                             title="Eliminar evento"
@@ -1087,7 +1380,7 @@ export default function Configuracion() {
                   })}
                   {(!config.dias_sin_servicio_detallados || config.dias_sin_servicio_detallados.length === 0) && (
                     <tr>
-                      <td colSpan={3} className="px-3 py-4 text-center text-slate-500 text-[10px]">
+                      <td colSpan={4} className="px-3 py-4 text-center text-slate-500 text-[10px]">
                         No hay fechas sin servicio ordinario registradas.
                       </td>
                     </tr>
@@ -1440,162 +1733,24 @@ export default function Configuracion() {
 
       {/* CONTENIDO PESTAÑA 4: VIGENCIAS TEMPORALES */}
       {activeTab === 'vigencias' && (
-        <div className="space-y-6">
-          <div className="bg-slate-900/50 p-5 rounded border border-slate-800 space-y-4">
-            <div className="border-b border-slate-800 pb-3">
-              <h2 className="text-[11px] font-bold text-slate-100 uppercase tracking-widest flex items-center gap-2">
-                <History size={15} className="text-indigo-400" /> Programación de Vigencias Temporales de Cuadrante
-              </h2>
-              <p className="text-[10px] font-mono text-slate-500">
-                Añade cambios de ciclo o rotaciones indicando la fecha exacta en la que entran en vigor. Las fechas anteriores mantendrán su histórico intacto.
-              </p>
-            </div>
-
-            {/* Formulario de Nueva Vigencia */}
-            <form onSubmit={handleAddVigencia} className="bg-slate-950/80 p-4 rounded border border-slate-800/80 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-widest mb-1">Grupo Afectado</label>
-                  <select 
-                    value={vigenciaGrupoId} 
-                    onChange={e => setVigenciaGrupoId(e.target.value)} 
-                    className="w-full bg-slate-900 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-300 outline-none focus:border-indigo-500"
-                  >
-                    {grupos.map(g => (
-                      <option key={g.id} value={g.id}>{g.nombre.toUpperCase()}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-widest mb-1">Entrada en Vigor (Desde)</label>
-                  <input 
-                    required 
-                    type="date" 
-                    value={vigenciaFechaDesde} 
-                    onChange={e => setVigenciaFechaDesde(e.target.value)} 
-                    className="w-full bg-slate-900 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-300 outline-none focus:border-indigo-500 [color-scheme:dark]" 
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[9px] font-bold text-slate-500 uppercase tracking-widest mb-1">Descripción / Motivo</label>
-                  <input 
-                    type="text" 
-                    placeholder="Ej. Reincorporación post-verano / Cambio ciclo" 
-                    value={vigenciaDescripcion} 
-                    onChange={e => setVigenciaDescripcion(e.target.value)} 
-                    className="w-full bg-slate-900 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-300 outline-none focus:border-indigo-500" 
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-800">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input 
-                    type="checkbox" 
-                    checked={vigenciaInvertirCiclo} 
-                    onChange={e => setVigenciaInvertirCiclo(e.target.checked)} 
-                    className="rounded bg-slate-900 border-slate-700 text-indigo-600 focus:ring-0" 
-                  />
-                  <span className="text-[10px] font-mono text-slate-300">Invertir ciclo 7x7 (Pares / Impares)</span>
-                </label>
-
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input 
-                    type="checkbox" 
-                    checked={vigenciaDivisionMT} 
-                    onChange={e => setVigenciaDivisionMT(e.target.checked)} 
-                    className="rounded bg-slate-900 border-slate-700 text-indigo-600 focus:ring-0" 
-                  />
-                  <span className="text-[10px] font-mono text-slate-300">Dividir Mañanas/Tardes (≥4 agentes)</span>
-                </label>
-
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input 
-                    type="checkbox" 
-                    checked={vigenciaRotacionInvertida} 
-                    onChange={e => setVigenciaRotacionInvertida(e.target.checked)} 
-                    className="rounded bg-slate-900 border-slate-700 text-indigo-600 focus:ring-0" 
-                  />
-                  <span className="text-[10px] font-mono text-slate-300">Invertir orden inicial M/T</span>
-                </label>
-              </div>
-
-              <div className="flex justify-end">
-                <button 
-                  type="submit" 
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[10px] uppercase py-1.5 px-4 rounded flex items-center gap-1.5 transition-colors"
-                >
-                  <Plus size={14} /> Registrar Vigencia Temporal
-                </button>
-              </div>
-            </form>
-
-            {/* Listado de Vigencias por Grupo */}
-            <div className="space-y-4 mt-4">
-              {grupos.map((grupo) => (
-                <div key={grupo.id} className="bg-slate-950 p-4 rounded border border-slate-800">
-                  <div className="flex justify-between items-center mb-3">
-                    <span className="text-[11px] font-bold text-indigo-400 font-mono">{grupo.nombre.toUpperCase()}</span>
-                    <span className="text-[9px] font-mono text-slate-500">{(grupo.vigencias || []).length} vigencias programadas</span>
-                  </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left font-mono text-[10px] border-collapse">
-                        <thead className="bg-slate-900 border-b border-slate-800 text-slate-500">
-                          <tr>
-                            <th className="px-3 py-2 font-normal tracking-widest w-36">DESDE (DD/MM/AAAA)</th>
-                            <th className="px-3 py-2 font-normal tracking-widest">DESCRIPCIÓN</th>
-                            <th className="px-3 py-2 font-normal tracking-widest">INVERSIÓN CICLO</th>
-                            <th className="px-3 py-2 font-normal tracking-widest">DIVISIÓN M/T</th>
-                            <th className="px-3 py-2 font-normal tracking-widest text-right w-16">ELIMINAR</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {[...(grupo.vigencias || [])].sort((a, b) => a.fecha_desde.localeCompare(b.fecha_desde)).map((vigencia) => (
-                            <tr key={vigencia.id} className="border-b border-slate-800/50 hover:bg-indigo-500/5">
-                              <td className="px-3 py-2 text-indigo-400 font-bold">{formatFechaVisual(vigencia.fecha_desde)}</td>
-                              <td className="px-3 py-2 text-slate-300">{vigencia.descripcion}</td>
-                              <td className="px-3 py-2">
-                                {vigencia.invertir_ciclo ? (
-                                  <span className="text-amber-400 font-bold">✓ Sí (Invertido)</span>
-                                ) : (
-                                  <span className="text-slate-500">✗ Normal</span>
-                                )}
-                              </td>
-                              <td className="px-3 py-2">
-                                {vigencia.division_mt ? (
-                                  <span className="text-emerald-400">✓ Activa</span>
-                                ) : (
-                                  <span className="text-slate-500">✗ No</span>
-                                )}
-                              </td>
-                              <td className="px-3 py-2 text-right">
-                                <button 
-                                  onClick={() => handleRemoveVigencia(grupo.id!, vigencia.id!)}
-                                  className="text-slate-500 hover:text-rose-400 p-1 transition-colors"
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                          {(!grupo.vigencias || grupo.vigencias.length === 0) && (
-                            <tr>
-                              <td colSpan={5} className="px-3 py-3 text-center text-slate-500 text-[10px]">
-                                Sin vigencias programadas (sigue el patrón base {formatFechaVisual(grupo.patron_inicio)}).
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+        <TabVigenciasConfig
+          grupos={grupos}
+          vigenciaGrupoId={vigenciaGrupoId}
+          setVigenciaGrupoId={setVigenciaGrupoId}
+          vigenciaFechaDesde={vigenciaFechaDesde}
+          setVigenciaFechaDesde={setVigenciaFechaDesde}
+          vigenciaDescripcion={vigenciaDescripcion}
+          setVigenciaDescripcion={setVigenciaDescripcion}
+          vigenciaInvertirCiclo={vigenciaInvertirCiclo}
+          setVigenciaInvertirCiclo={setVigenciaInvertirCiclo}
+          vigenciaDivisionMT={vigenciaDivisionMT}
+          setVigenciaDivisionMT={setVigenciaDivisionMT}
+          vigenciaRotacionInvertida={vigenciaRotacionInvertida}
+          setVigenciaRotacionInvertida={setVigenciaRotacionInvertida}
+          onAddVigencia={handleAddVigencia}
+          onRemoveVigencia={handleRemoveVigencia}
+          formatFechaVisual={formatFechaVisual}
+        />
       )}
     </div>
   );

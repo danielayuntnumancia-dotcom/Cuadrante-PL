@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, useNavigate, useLocation } from 'react-router-dom';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import { auth, googleProvider } from './lib/firebase';
-import { LogOut, Calendar, Users, Settings, LayoutDashboard, FlaskConical, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { isAuthorizedUser } from './lib/authConfig';
+import { LogOut, Calendar, Users, Settings, LayoutDashboard, FlaskConical, PanelLeftClose, PanelLeftOpen, ShieldAlert } from 'lucide-react';
 import { cn } from './lib/utils';
+import { FeedbackProvider } from './components/ui/feedback';
 
 // Pages
 import Dashboard from './pages/Dashboard';
@@ -52,6 +54,30 @@ function ProtectedRoute({ children, user }: { children: React.ReactNode, user: U
             className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-mono text-[11px] uppercase tracking-widest py-2 rounded transition-colors"
           >
             Autenticar con Google
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (!isAuthorizedUser(user)) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-slate-950 text-slate-300 font-sans p-4">
+        <div className="text-center p-8 bg-slate-900/60 border border-rose-500/40 rounded-lg shadow-2xl max-w-md w-full">
+          <div className="w-12 h-12 bg-rose-500/20 text-rose-400 border border-rose-500/30 rounded flex items-center justify-center mx-auto mb-4">
+            <ShieldAlert size={24} />
+          </div>
+          <h1 className="font-bold text-slate-100 mb-2 uppercase tracking-widest text-[13px]">
+            Acceso restringido a Jefatura
+          </h1>
+          <p className="text-slate-400 mb-4 text-[11px] font-mono leading-relaxed">
+            La cuenta <strong className="text-slate-200">{user.email || 'actual'}</strong> no está autorizada para acceder a este panel de control.
+          </p>
+          <button
+            type="button"
+            onClick={() => signOut(auth)}
+            className="w-full bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-mono text-[11px] uppercase tracking-widest py-2 rounded transition-colors inline-flex items-center justify-center gap-2"
+          >
+            <LogOut size={14} /> Cerrar sesión e intentar con otra cuenta
           </button>
         </div>
       </div>
@@ -186,14 +212,16 @@ export default function App() {
   }
 
   return (
-    <Router>
-      <Routes>
-        <Route path="/" element={<ProtectedRoute user={user}><Dashboard /></ProtectedRoute>} />
-        <Route path="/cuadrante" element={<ProtectedRoute user={user}><Cuadrante /></ProtectedRoute>} />
-        <Route path="/simulador" element={<ProtectedRoute user={user}><Simulador /></ProtectedRoute>} />
-        <Route path="/plantilla" element={<ProtectedRoute user={user}><Plantilla /></ProtectedRoute>} />
-        <Route path="/configuracion" element={<ProtectedRoute user={user}><Configuracion /></ProtectedRoute>} />
-      </Routes>
-    </Router>
+    <FeedbackProvider>
+      <Router>
+        <Routes>
+          <Route path="/" element={<ProtectedRoute user={user}><Dashboard /></ProtectedRoute>} />
+          <Route path="/cuadrante" element={<ProtectedRoute user={user}><Cuadrante /></ProtectedRoute>} />
+          <Route path="/simulador" element={<ProtectedRoute user={user}><Simulador /></ProtectedRoute>} />
+          <Route path="/plantilla" element={<ProtectedRoute user={user}><Plantilla /></ProtectedRoute>} />
+          <Route path="/configuracion" element={<ProtectedRoute user={user}><Configuracion /></ProtectedRoute>} />
+        </Routes>
+      </Router>
+    </FeedbackProvider>
   );
 }

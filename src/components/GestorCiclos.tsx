@@ -7,17 +7,22 @@ import {
   TurnoCicloTrabajo,
 } from '../types';
 import { catalogoCiclosPorDefecto } from '../lib/scheduleEngine';
+import EditorCicloCompuesto, { PRESETS_COMPUESTOS } from './ciclos/EditorCicloCompuesto';
 import {
   Repeat,
   Plus,
   Trash2,
   RotateCcw,
   Sparkles,
+  CheckCircle2,
 } from 'lucide-react';
 
 interface GestorCiclosProps {
   ciclos: DefinicionCiclo[];
   onChange: (nuevos: DefinicionCiclo[]) => void;
+  anioLabel?: string;
+  cicloActivoAnioId?: string;
+  onActivarParaAnio?: (ciclo: DefinicionCiclo) => Promise<void> | void;
 }
 
 const DIAS_LISTA: { key: DiaSemana; abrev: string; label: string }[] = [
@@ -99,7 +104,13 @@ const PRESETS_RAPIDOS: Omit<DefinicionCiclo, 'id'>[] = [
   },
 ];
 
-export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
+export default function GestorCiclos({
+  ciclos,
+  onChange,
+  anioLabel,
+  cicloActivoAnioId,
+  onActivarParaAnio,
+}: GestorCiclosProps) {
   const [selectedId, setSelectedId] = useState<string>(ciclos[0]?.id || '7x7_grupo');
 
   const cicloActivo =
@@ -211,7 +222,9 @@ export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
           {ciclos.map((c) => {
             const isSel = c.id === cicloActivo.id;
             const descModo =
-              c.modo === 'bloques'
+              c.type === 'compound' && c.pattern?.length
+                ? `Compuesto ${c.pattern.length} días (${c.pattern.filter((d) => d === 1).length}T / ${c.pattern.filter((d) => d === 0).length}L)`
+                : c.modo === 'bloques'
                 ? `${c.dias_trabajo || 7}×${c.dias_descanso || 7} bloques (${c.turno_trabajo})`
                 : c.modo === 'semanal'
                 ? `Semanal ${(c.dias_semana_activos || []).length}d/sem (${c.turno_trabajo})`
@@ -292,15 +305,33 @@ export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
                 Cualquier ajuste aquí se aplica automáticamente a los grupos y efectivos que tengan asignado este ciclo.
               </p>
             </div>
-            {cicloActivo.es_sistema && (
-              <button
-                type="button"
-                onClick={() => handleRestaurarBase(cicloActivo.id)}
-                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[10px] flex items-center gap-1"
-              >
-                <RotateCcw size={12} /> Restaurar Original
-              </button>
-            )}
+            <div className="flex items-center gap-2 flex-wrap">
+              {onActivarParaAnio && (
+                <button
+                  type="button"
+                  onClick={() => onActivarParaAnio(cicloActivo)}
+                  className={`px-3 py-1 rounded text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 border transition-colors ${
+                    cicloActivoAnioId === cicloActivo.id
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-500'
+                  }`}
+                >
+                  <CheckCircle2 size={12} />
+                  {cicloActivoAnioId === cicloActivo.id
+                    ? `Activo en ${anioLabel || 'grupos'}`
+                    : `Establecer activo para ${anioLabel || 'grupos'}`}
+                </button>
+              )}
+              {cicloActivo.es_sistema && (
+                <button
+                  type="button"
+                  onClick={() => handleRestaurarBase(cicloActivo.id)}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[10px] flex items-center gap-1"
+                >
+                  <RotateCcw size={12} /> Restaurar Original
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Nombre y Modo */}
@@ -319,50 +350,103 @@ export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
 
             <div>
               <label className="block text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                Tipo de Estructura / Cadencia
+                Tipo de Ciclo
               </label>
-              <select
-                value={cicloActivo.modo}
-                onChange={(e) => {
-                  const modo = e.target.value as ModoCadenciaCiclo;
-                  actualizarCiclo({
-                    modo,
-                    ...(modo === 'bloques' && !cicloActivo.dias_trabajo
-                      ? { dias_trabajo: 7, dias_descanso: 7 }
-                      : {}),
-                    ...(modo === 'semanal' && !cicloActivo.dias_semana_activos
-                      ? {
-                          dias_semana_activos: [
-                            'lunes',
-                            'martes',
-                            'miercoles',
-                            'jueves',
-                            'viernes',
-                          ],
-                        }
-                      : {}),
-                    ...(modo === 'secuencia' && !cicloActivo.secuencia
-                      ? { secuencia: secuenciaActual }
-                      : {}),
-                  });
-                }}
-                className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-slate-200 outline-none focus:border-indigo-500"
-              >
-                <option value="bloques">
-                  BLOQUES TRABAJO × DESCANSO (Ej. 7x7, 6x6, 5x5)
-                </option>
-                <option value="semanal">
-                  DÍAS DE LA SEMANA FIJOS (Ej. L-V, L-S, S-D)
-                </option>
-                <option value="secuencia">
-                  SECUENCIA DÍA A DÍA PERSONALIZADA (Ej. MMTTNNLLLL)
-                </option>
-              </select>
+              <div className="grid grid-cols-2 gap-1.5 mb-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    actualizarCiclo({
+                      type: 'simple',
+                      modo: cicloActivo.modo || 'bloques',
+                    })
+                  }
+                  className={`px-2.5 py-1.5 rounded border text-[10px] font-bold uppercase transition-colors ${
+                    cicloActivo.type !== 'compound'
+                      ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Ciclo Simple
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    actualizarCiclo({
+                      type: 'compound',
+                      pattern:
+                        cicloActivo.pattern && cicloActivo.pattern.length > 0
+                          ? cicloActivo.pattern
+                          : [...PRESETS_COMPUESTOS[0].pattern],
+                    })
+                  }
+                  className={`px-2.5 py-1.5 rounded border text-[10px] font-bold uppercase transition-colors ${
+                    cicloActivo.type === 'compound'
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Ciclo Compuesto
+                </button>
+              </div>
+              {cicloActivo.type !== 'compound' && (
+                <select
+                  value={cicloActivo.modo}
+                  onChange={(e) => {
+                    const modo = e.target.value as ModoCadenciaCiclo;
+                    actualizarCiclo({
+                      type: 'simple',
+                      modo,
+                      ...(modo === 'bloques' && !cicloActivo.dias_trabajo
+                        ? { dias_trabajo: 7, dias_descanso: 7 }
+                        : {}),
+                      ...(modo === 'semanal' && !cicloActivo.dias_semana_activos
+                        ? {
+                            dias_semana_activos: [
+                              'lunes',
+                              'martes',
+                              'miercoles',
+                              'jueves',
+                              'viernes',
+                            ],
+                          }
+                        : {}),
+                      ...(modo === 'secuencia' && !cicloActivo.secuencia
+                        ? { secuencia: secuenciaActual }
+                        : {}),
+                    });
+                  }}
+                  className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-slate-200 outline-none focus:border-indigo-500"
+                >
+                  <option value="bloques">
+                    BLOQUES TRABAJO × DESCANSO (Ej. 7x7, 6x6, 5x5)
+                  </option>
+                  <option value="semanal">
+                    DÍAS DE LA SEMANA FIJOS (Ej. L-V, L-S, S-D)
+                  </option>
+                  <option value="secuencia">
+                    SECUENCIA DÍA A DÍA PERSONALIZADA (Ej. MMTTNNLLLL)
+                  </option>
+                </select>
+              )}
             </div>
           </div>
 
           {/* Configuración específica según modo */}
-          {cicloActivo.modo === 'bloques' && (
+          {cicloActivo.type === 'compound' && (
+            <EditorCicloCompuesto
+              pattern={
+                cicloActivo.pattern && cicloActivo.pattern.length > 0
+                  ? cicloActivo.pattern
+                  : [...PRESETS_COMPUESTOS[0].pattern]
+              }
+              turnoTrabajo={cicloActivo.turno_trabajo || 'AUTO'}
+              onChangePattern={(nuevo) => actualizarCiclo({ pattern: nuevo, type: 'compound' })}
+              onChangeTurno={(turno) => actualizarCiclo({ turno_trabajo: turno })}
+            />
+          )}
+
+          {cicloActivo.type !== 'compound' && cicloActivo.modo === 'bloques' && (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-950/70 p-4 rounded border border-slate-800">
               <div>
                 <label className="block text-[9px] font-bold text-emerald-400 uppercase mb-1">
@@ -420,7 +504,7 @@ export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
             </div>
           )}
 
-          {cicloActivo.modo === 'semanal' && (
+          {cicloActivo.type !== 'compound' && cicloActivo.modo === 'semanal' && (
             <div className="space-y-3 bg-slate-950/70 p-4 rounded border border-slate-800">
               <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-2">
                 <span className="text-[10px] font-bold text-slate-300 uppercase">
@@ -475,7 +559,7 @@ export default function GestorCiclos({ ciclos, onChange }: GestorCiclosProps) {
             </div>
           )}
 
-          {cicloActivo.modo === 'secuencia' && (
+          {cicloActivo.type !== 'compound' && cicloActivo.modo === 'secuencia' && (
             <div className="space-y-3 bg-slate-950/70 p-4 rounded border border-slate-800">
               <div className="flex flex-wrap justify-between items-center gap-2">
                 <span className="text-[10px] font-bold text-slate-300 uppercase">

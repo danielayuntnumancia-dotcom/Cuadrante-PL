@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
-import { db } from '../lib/firebase';
-import { CalendarCheck2, FileSpreadsheet } from 'lucide-react';
+import { cargarConfiguracionAnio, db } from '../lib/firebase';
+import { Calendar, CalendarCheck2, ChevronLeft, ChevronRight, Download, FileSpreadsheet } from 'lucide-react';
+import {
+  exportarResumenAnualExcel,
+  exportarResumenAnualPDF,
+  FilaResumenAnualExport,
+} from '../lib/cuadranteExports';
 import {
   Agente,
   AusenciaJustificada,
@@ -13,6 +18,7 @@ import {
 import {
   calcularContadoresPeriodo,
   obtenerEtiquetaRegimen,
+  ordenarAgentesPorGrupoYTIP,
 } from '../lib/scheduleEngine';
 import { formatFechaVisual } from './Configuracion';
 import { endOfYear, format, parseISO, startOfYear } from 'date-fns';
@@ -28,6 +34,12 @@ export default function Dashboard() {
   const [anioFiltro, setAnioFiltro] = useState<number>(new Date().getFullYear());
   const [agenteFestivosId, setAgenteFestivosId] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    cargarConfiguracionAnio(anioFiltro).then((cfg) => {
+      if (cfg) setConfig(cfg);
+    });
+  }, [anioFiltro]);
 
   useEffect(() => {
     async function load() {
@@ -116,6 +128,11 @@ export default function Dashboard() {
     xlsx.writeFile(wb, `informe_horas_extras_${anioFiltro}.xlsx`);
   };
 
+  const agentesOrdenados = useMemo(
+    () => ordenarAgentesPorGrupoYTIP(agentes, grupos),
+    [agentes, grupos]
+  );
+
   if (loading) {
     return (
       <div className="text-[10px] font-mono text-slate-500 uppercase tracking-widest p-4">
@@ -126,8 +143,8 @@ export default function Dashboard() {
 
   const agentesFestivosFiltrados =
     agenteFestivosId === 'ALL'
-      ? agentes
-      : agentes.filter((a) => a.id === agenteFestivosId);
+      ? agentesOrdenados
+      : agentesOrdenados.filter((a) => a.id === agenteFestivosId);
 
   return (
     <div className="space-y-5 pb-8">
@@ -143,15 +160,43 @@ export default function Dashboard() {
         </div>
 
         <div className="flex items-center gap-2 font-mono text-[11px]">
-          <span className="text-slate-400 text-[10px] uppercase">Año:</span>
-          <input
-            type="number"
-            min={2024}
-            max={2035}
-            value={anioFiltro}
-            onChange={(e) => setAnioFiltro(parseInt(e.target.value) || anioFiltro)}
-            className="w-20 bg-slate-900 border border-slate-700 rounded px-2 py-1 text-center font-bold text-indigo-300 outline-none"
-          />
+          <div className="flex items-center bg-slate-900/90 border border-slate-800 rounded overflow-hidden">
+            <button
+              type="button"
+              disabled={anioFiltro <= 2024}
+              onClick={() => setAnioFiltro((y) => Math.max(2024, y - 1))}
+              className="p-1.5 text-slate-400 hover:text-indigo-400 hover:bg-slate-800 disabled:opacity-30 transition-colors border-r border-slate-800"
+              title="Año anterior"
+              aria-label="Año anterior"
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <div className="flex items-center gap-1.5 px-2.5 py-1">
+              <Calendar size={13} className="text-indigo-400 shrink-0" />
+              <select
+                aria-label="Seleccionar año"
+                value={anioFiltro}
+                onChange={(e) => setAnioFiltro(Number(e.target.value))}
+                className="bg-transparent text-slate-100 font-bold text-[11px] uppercase tracking-widest outline-none cursor-pointer"
+              >
+                {Array.from({ length: 12 }, (_, idx) => 2024 + idx).map((y) => (
+                  <option key={y} value={y} className="bg-slate-950 text-slate-100">
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button
+              type="button"
+              disabled={anioFiltro >= 2035}
+              onClick={() => setAnioFiltro((y) => Math.min(2035, y + 1))}
+              className="p-1.5 text-slate-400 hover:text-indigo-400 hover:bg-slate-800 disabled:opacity-30 transition-colors border-l border-slate-800"
+              title="Año siguiente"
+              aria-label="Año siguiente"
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
           <button
             type="button"
             onClick={exportarInformeExtrasExcel}
@@ -164,10 +209,84 @@ export default function Dashboard() {
 
       {/* Tabla principal: Desglose Individual por Efectivo */}
       <div className="bg-slate-900/50 border border-slate-800 rounded overflow-hidden shrink-0">
-        <div className="px-4 py-2 bg-slate-900 border-b border-slate-800">
+        <div className="px-4 py-2 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-[11px] font-bold text-slate-200 uppercase tracking-widest">
             Desglose Individual por Efectivo ({anioFiltro})
           </h2>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const filas: FilaResumenAnualExport[] = agentesOrdenados.map((ag) => {
+                  const r = ag.id ? contadoresAnio[ag.id] : undefined;
+                  const { textoCorto } = obtenerEtiquetaRegimen(ag, grupos, config);
+                  const otrasAus =
+                    (r?.bajasIT ?? 0) +
+                    (r?.comisionesCS ?? 0) +
+                    (r?.excedenciasEX ?? 0) +
+                    (r?.juiciosJ ?? 0);
+                  return {
+                    placa: ag.placa,
+                    nombre: ag.nombre,
+                    regimen: textoCorto,
+                    diasM: r?.diasM ?? 0,
+                    diasT: r?.diasT ?? 0,
+                    horasOrdinarias: r?.horasOrdinarias ?? 0,
+                    apDisp: r?.apRestantes ?? ag.asuntos_propios_total,
+                    apTotal: ag.asuntos_propios_total,
+                    vacConsumidas: r?.vacacionesConsumidas ?? 0,
+                    vacTotal: ag.dias_vacaciones_total ?? 22,
+                    otrasAus,
+                    festivosTrabajados: r?.festivosTrabajados.length ?? 0,
+                    festivosEnLibranza: r?.festivosEnLibranza.length ?? 0,
+                    horasExtras: r?.horasExtras ?? 0,
+                    costeExtras: r?.costeExtras ?? 0,
+                  };
+                });
+                exportarResumenAnualExcel(anioFiltro, filas);
+              }}
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1 rounded flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest transition-colors"
+              title="Descargar resumen anual en Excel"
+            >
+              <FileSpreadsheet size={12} className="text-emerald-400" /> Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const filas: FilaResumenAnualExport[] = agentesOrdenados.map((ag) => {
+                  const r = ag.id ? contadoresAnio[ag.id] : undefined;
+                  const { textoCorto } = obtenerEtiquetaRegimen(ag, grupos, config);
+                  const otrasAus =
+                    (r?.bajasIT ?? 0) +
+                    (r?.comisionesCS ?? 0) +
+                    (r?.excedenciasEX ?? 0) +
+                    (r?.juiciosJ ?? 0);
+                  return {
+                    placa: ag.placa,
+                    nombre: ag.nombre,
+                    regimen: textoCorto,
+                    diasM: r?.diasM ?? 0,
+                    diasT: r?.diasT ?? 0,
+                    horasOrdinarias: r?.horasOrdinarias ?? 0,
+                    apDisp: r?.apRestantes ?? ag.asuntos_propios_total,
+                    apTotal: ag.asuntos_propios_total,
+                    vacConsumidas: r?.vacacionesConsumidas ?? 0,
+                    vacTotal: ag.dias_vacaciones_total ?? 22,
+                    otrasAus,
+                    festivosTrabajados: r?.festivosTrabajados.length ?? 0,
+                    festivosEnLibranza: r?.festivosEnLibranza.length ?? 0,
+                    horasExtras: r?.horasExtras ?? 0,
+                    costeExtras: r?.costeExtras ?? 0,
+                  };
+                });
+                exportarResumenAnualPDF(anioFiltro, filas);
+              }}
+              className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 px-2.5 py-1 rounded flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest transition-colors"
+              title="Descargar resumen anual en PDF"
+            >
+              <Download size={12} className="text-indigo-400" /> PDF
+            </button>
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left font-mono text-[11px] border-collapse">
@@ -186,7 +305,7 @@ export default function Dashboard() {
               </tr>
             </thead>
             <tbody>
-              {agentes.map((ag) => {
+              {agentesOrdenados.map((ag) => {
                 const r = ag.id ? contadoresAnio[ag.id] : undefined;
                 const { textoCorto } = obtenerEtiquetaRegimen(ag, grupos, config);
                 const otrasAus =
@@ -277,7 +396,7 @@ export default function Dashboard() {
             className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-[10px] font-mono text-slate-200 outline-none"
           >
             <option value="ALL">TODOS LOS EFECTIVOS</option>
-            {agentes.map((a) => (
+            {agentesOrdenados.map((a) => (
               <option key={a.id} value={a.id}>
                 #{a.placa} · {a.nombre}
               </option>

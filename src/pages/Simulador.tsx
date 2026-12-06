@@ -10,7 +10,10 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { cargarConfiguracionAnio, db } from '../lib/firebase';
+import { useFeedback } from '../components/ui/feedback';
+import EditorCeldas, { CeldaObjetivo } from '../components/cuadrante/EditorCeldas';
+import TabAnualSimulador from '../components/simulador/TabAnualSimulador';
 import {
   Agente,
   AusenciaJustificada,
@@ -31,6 +34,7 @@ import {
   getRegimenEfectivo,
   obtenerCatalogoCiclos,
   obtenerEtiquetaRegimen,
+  ordenarAgentesPorGrupoYTIP,
   resolverMesCompleto,
   ResumenContadoresAgente,
   toFechaISO,
@@ -70,22 +74,22 @@ import {
   BarChart3,
   RotateCcw,
   Repeat,
+  Edit3,
+  Eraser,
   X,
 } from 'lucide-react';
-import * as xlsx from 'xlsx';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
-
-interface jsPDFWithAutoTable extends jsPDF {
-  autoTable: (options: any) => void;
-}
+import {
+  exportarMesesExcel,
+  exportarMesesPDF,
+  ColumnasResumenExport,
+  MesExportData,
+} from '../lib/cuadranteExports';
+import ModalExportar from '../components/cuadrante/ModalExportar';
 
 const MESES_CORTOS = [
   'ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN',
   'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC',
 ];
-
-const CICLO_CLICK_MANUAL = ['', 'M', 'T', 'L', 'V', 'AP'];
 
 function adaptarConfigAlAnio(base: ConfiguracionAnual, anioDestino: number): ConfiguracionAnual {
   const clon: ConfiguracionAnual = JSON.parse(JSON.stringify(base));
@@ -126,6 +130,18 @@ export default function Simulador() {
   const [nuevoNombre, setNuevoNombre] = useState('');
   const [nuevoAnio, setNuevoAnio] = useState<number>(new Date().getFullYear() + 1);
   const [incluirEventosActuales, setIncluirEventosActuales] = useState(false);
+
+  const { toast, confirm } = useFeedback();
+
+  // Editor unificado de casillas simuladas y multi-selección
+  const [editorOpenSim, setEditorOpenSim] = useState(false);
+  const [editorCellsSim, setEditorCellsSim] = useState<CeldaObjetivo[]>([]);
+  const [exportModalOpenSim, setExportModalOpenSim] = useState(false);
+  const [exportFormatSim, setExportFormatSim] = useState<'excel' | 'pdf'>('excel');
+  const [selectedKeysSim, setSelectedKeysSim] = useState<Set<string>>(new Set());
+  const [selectionAnchorSim, setSelectionAnchorSim] = useState<{ agIdx: number; diaIdx: number } | null>(null);
+  const [dragMovedSim, setDragMovedSim] = useState(false);
+  const [isDraggingSelectSim, setIsDraggingSelectSim] = useState(false);
 
   // Form Vigencia simulada
   const [vigGrupoId, setVigGrupoId] = useState('');
@@ -219,13 +235,19 @@ export default function Simulador() {
           : {}),
       }));
 
+      const cfgAnio = await cargarConfiguracionAnio(nuevoAnio);
+      const configInicial =
+        cfgAnio && String(cfgAnio.año) === String(nuevoAnio)
+          ? JSON.parse(JSON.stringify(cfgAnio))
+          : adaptarConfigAlAnio(baseReal.config, nuevoAnio);
+
       const nuevo: Omit<EscenarioSimulacion, 'id'> = {
         nombre: nuevoNombre.trim(),
         anio: nuevoAnio,
         actualizado_el: new Date().toISOString(),
         agentes: JSON.parse(JSON.stringify(baseReal.agentes)),
         grupos: gruposClon,
-        config: adaptarConfigAlAnio(baseReal.config, nuevoAnio),
+        config: configInicial,
         ausencias:
           incluirEventosActuales && esMismoAnio
             ? JSON.parse(JSON.stringify(baseReal.ausencias))
@@ -253,9 +275,10 @@ export default function Simulador() {
       setIsNuevoOpen(false);
       setNuevoNombre('');
       setSubTab('reglas');
+      toast.success(`Simulación "${creado.nombre}" creada.`);
     } catch (err) {
       console.error('Error creando simulación:', err);
-      alert('No se pudo crear la simulación.');
+      toast.error('No se pudo crear la simulación.');
     } finally {
       setGuardando(false);
     }
@@ -274,9 +297,10 @@ export default function Simulador() {
       setEscenarios((prev) => [creado, ...prev]);
       setActivo(JSON.parse(JSON.stringify(creado)));
       setSinGuardar(false);
+      toast.success(`Borrador duplicado como "${creado.nombre}".`);
     } catch (err) {
       console.error(err);
-      alert('Error duplicando simulación.');
+      toast.error('Error duplicando simulación.');
     } finally {
       setGuardando(false);
     }
@@ -298,9 +322,10 @@ export default function Simulador() {
       );
       setActivo(payload);
       setSinGuardar(false);
+      toast.success('Borrador de simulación guardado.');
     } catch (err) {
       console.error('Error guardando simulación:', err);
-      alert('Error guardando el borrador de simulación.');
+      toast.error('Error guardando el borrador de simulación.');
     } finally {
       setGuardando(false);
     }
@@ -308,18 +333,35 @@ export default function Simulador() {
 
   const handleEliminarActivo = async () => {
     if (!activo?.id) return;
-    if (!confirm(`¿Eliminar permanentemente el borrador "${activo.nombre}"?`)) return;
-    await deleteDoc(doc(db, 'simulaciones', activo.id));
-    const restantes = escenarios.filter((s) => s.id !== activo.id);
-    setEscenarios(restantes);
-    setActivo(restantes[0] ? JSON.parse(JSON.stringify(restantes[0])) : null);
-    setSinGuardar(false);
+    const ok = await confirm({
+      title: 'Eliminar borrador de simulación',
+      description: `¿Eliminar permanentemente el borrador "${activo.nombre}"? Esta acción no se puede deshacer.`,
+      confirmLabel: 'Eliminar borrador',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await deleteDoc(doc(db, 'simulaciones', activo.id));
+      const restantes = escenarios.filter((s) => s.id !== activo.id);
+      setEscenarios(restantes);
+      setActivo(restantes[0] ? JSON.parse(JSON.stringify(restantes[0])) : null);
+      setSinGuardar(false);
+      toast.success('Borrador eliminado.');
+    } catch (err) {
+      console.error(err);
+      toast.error('Error al eliminar el borrador.');
+    }
   };
 
   const handleAplicarAlOficial = async () => {
     if (!activo) return;
-    const msg = `¿Aplicar las reglas, regímenes de agentes y grupos de "${activo.nombre}" (Año ${activo.anio}) al CUADRANTE OFICIAL?\n\nEsto actualizará los Grupos, las fichas de Agentes (grupo, régimen L-V y semanas fijas) y la Configuración Anual.`;
-    if (!confirm(msg)) return;
+    const ok = await confirm({
+      title: `Aplicar "${activo.nombre}" al Cuadrante Oficial`,
+      description: `¿Aplicar las reglas, regímenes de agentes y grupos de "${activo.nombre}" (Año ${activo.anio}) al CUADRANTE OFICIAL?\n\nEsto actualizará los Grupos, las fichas de Agentes (grupo, régimen L-V y semanas fijas) y la Configuración Anual.`,
+      confirmLabel: 'Aplicar al Oficial',
+      variant: 'danger',
+    });
+    if (!ok) return;
 
     setGuardando(true);
     try {
@@ -341,11 +383,11 @@ export default function Simulador() {
       const cfgClean = JSON.parse(JSON.stringify(activo.config));
       await setDoc(doc(db, 'configuracion', 'anual'), cfgClean);
       await batch.commit();
-      alert('Simulación aplicada con éxito al Cuadrante Oficial.');
+      toast.success('Simulación aplicada con éxito al Cuadrante Oficial.');
       await cargarTodo();
     } catch (err) {
       console.error('Error aplicando al oficial:', err);
-      alert('Error al aplicar la simulación al cuadrante oficial.');
+      toast.error('Error al aplicar la simulación al cuadrante oficial.');
     } finally {
       setGuardando(false);
     }
@@ -368,18 +410,7 @@ export default function Simulador() {
 
   const agentesOrdenados = useMemo(() => {
     if (!activo) return [];
-    const mapaGrupo = new Map<string, string>(
-      activo.grupos.map((g): [string, string] => [g.id || '', g.nombre || ''])
-    );
-    return [...activo.agentes].sort((a, b) => {
-      const regA = getRegimenEfectivo(a) !== '7x7_grupo' ? 0 : 1;
-      const regB = getRegimenEfectivo(b) !== '7x7_grupo' ? 0 : 1;
-      if (regA !== regB) return regA - regB;
-      const gA = mapaGrupo.get(a.id_grupo) || 'ZZZ';
-      const gB = mapaGrupo.get(b.id_grupo) || 'ZZZ';
-      if (gA !== gB) return gA.localeCompare(gB);
-      return (a.placa || '').localeCompare(b.placa || '', undefined, { numeric: true });
-    });
+    return ordenarAgentesPorGrupoYTIP(activo.agentes, activo.grupos);
   }, [activo]);
 
   const motorCtxSim = useMemo(() => {
@@ -413,83 +444,235 @@ export default function Simulador() {
     return calcularContadoresPeriodo(startOfYear(fAnio), endOfYear(fAnio), motorCtxSim);
   }, [activo?.anio, motorCtxSim]);
 
-  // Clic rápido en celda simulada: rota entre Automático -> M -> T -> L -> V -> AP
-  const handleToggleCeldaSimulada = (agenteId: string, dia: Date) => {
-    const ym = format(dia, 'yyyy-MM');
-    const dd = format(dia, 'dd');
+  const todayISOSim = toFechaISO(new Date());
+  const keyOfSim = (agenteId: string, dia: Date) => `${agenteId}__${toFechaISO(dia)}`;
+
+  const abrirModalCeldaSim = (agente: Agente, dia: Date) => {
+    setEditorCellsSim([{ agente, fecha: dia }]);
+    setEditorOpenSim(true);
+  };
+
+  const abrirModalSeleccionMultipleSim = () => {
+    const targets: CeldaObjetivo[] = [];
+    for (const ag of agentesOrdenados) {
+      if (!ag.id) continue;
+      for (const dia of diasMes) {
+        if (selectedKeysSim.has(keyOfSim(ag.id, dia))) {
+          targets.push({ agente: ag, fecha: dia });
+        }
+      }
+    }
+    if (targets.length === 0) return;
+    setEditorCellsSim(targets);
+    setEditorOpenSim(true);
+  };
+
+  const seleccionarRectanguloSim = (
+    anchor: { agIdx: number; diaIdx: number },
+    end: { agIdx: number; diaIdx: number }
+  ) => {
+    const minAg = Math.min(anchor.agIdx, end.agIdx);
+    const maxAg = Math.max(anchor.agIdx, end.agIdx);
+    const minDia = Math.min(anchor.diaIdx, end.diaIdx);
+    const maxDia = Math.max(anchor.diaIdx, end.diaIdx);
+    const next = new Set<string>();
+    for (let r = minAg; r <= maxAg; r++) {
+      const ag = agentesOrdenados[r];
+      if (!ag?.id) continue;
+      for (let c = minDia; c <= maxDia; c++) {
+        const dia = diasMes[c];
+        if (dia) next.add(keyOfSim(ag.id, dia));
+      }
+    }
+    setSelectedKeysSim(next);
+  };
+
+  useEffect(() => {
+    if (!isDraggingSelectSim) return;
+    const onUp = () => setIsDraggingSelectSim(false);
+    window.addEventListener('mouseup', onUp);
+    return () => window.removeEventListener('mouseup', onUp);
+  }, [isDraggingSelectSim]);
+
+  const aplicarCodigoSimACeldas = (
+    cellsTarget: CeldaObjetivo[],
+    valorRaw: string,
+    fechaFinRango?: string
+  ) => {
+    if (cellsTarget.length === 0 || !activo) return;
+    const valor = valorRaw.trim().toUpperCase();
+    const pares: { agenteId: string; fecha: Date }[] = [];
+
+    if (cellsTarget.length === 1 && fechaFinRango && cellsTarget[0].agente.id) {
+      const inicio = parseISO(toFechaISO(cellsTarget[0].fecha));
+      const fin = parseISO(fechaFinRango);
+      const diasRango = eachDayOfInterval({
+        start: inicio,
+        end: fin < inicio ? inicio : fin,
+      });
+      for (const d of diasRango) {
+        pares.push({ agenteId: cellsTarget[0].agente.id, fecha: d });
+      }
+    } else {
+      for (const c of cellsTarget) {
+        if (c.agente.id) pares.push({ agenteId: c.agente.id, fecha: c.fecha });
+      }
+    }
+
+    if (pares.length === 0) return;
+
+    const prevSnapshot: TurnoImportado[] = JSON.parse(
+      JSON.stringify(activo.turnosImportados || [])
+    );
+
     actualizarActivo((draft) => {
       const lista = draft.turnosImportados || [];
-      let docMes = lista.find((t) => t.id_agente === agenteId && t.mes_anio === ym);
-      const actualManual = docMes?.turnos?.[dd] || '';
-      const idx = CICLO_CLICK_MANUAL.indexOf(actualManual);
-      const siguiente = CICLO_CLICK_MANUAL[(idx + 1) % CICLO_CLICK_MANUAL.length];
-
-      if (!docMes) {
-        if (siguiente !== '') {
-          lista.push({ id_agente: agenteId, mes_anio: ym, turnos: { [dd]: siguiente } });
+      for (const p of pares) {
+        const ym = format(p.fecha, 'yyyy-MM');
+        const dd = format(p.fecha, 'dd');
+        let docMes = lista.find((t) => t.id_agente === p.agenteId && t.mes_anio === ym);
+        if (!docMes) {
+          if (valor !== '') {
+            lista.push({ id_agente: p.agenteId, mes_anio: ym, turnos: { [dd]: valor } });
+          }
+        } else {
+          if (valor === '') delete docMes.turnos[dd];
+          else docMes.turnos[dd] = valor;
         }
-      } else {
-        if (siguiente === '') delete docMes.turnos[dd];
-        else docMes.turnos[dd] = siguiente;
       }
       draft.turnosImportados = lista;
       return draft;
     });
+    setEditorOpenSim(false);
+    setSelectedKeysSim(new Set());
+
+    const msg =
+      valor === ''
+        ? `${pares.length} casilla${pares.length > 1 ? 's simuladas restauradas' : ' simulada restaurada'}.`
+        : `Código "${valor}" aplicado en simulación (${pares.length} casilla${pares.length > 1 ? 's' : ''}).`;
+
+    toast.success(msg, {
+      label: 'Deshacer',
+      onUndo: () => {
+        actualizarActivo((draft) => {
+          draft.turnosImportados = prevSnapshot;
+          return draft;
+        });
+      },
+    });
   };
+
+  const aplicarTurnoSeleccionMultipleSim = (codigo: string) => {
+    const targets: CeldaObjetivo[] = [];
+    for (const ag of agentesOrdenados) {
+      if (!ag.id) continue;
+      for (const dia of diasMes) {
+        if (selectedKeysSim.has(keyOfSim(ag.id, dia))) {
+          targets.push({ agente: ag, fecha: dia });
+        }
+      }
+    }
+    aplicarCodigoSimACeldas(targets, codigo);
+  };
+
+  useEffect(() => {
+    if (selectedKeysSim.size === 0 || editorOpenSim || isNuevoOpen || subTab !== 'cuadrante') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const k = e.key.toUpperCase();
+      if (['M', 'T', 'N', 'L', 'V'].includes(k)) {
+        e.preventDefault();
+        aplicarTurnoSeleccionMultipleSim(k);
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        aplicarTurnoSeleccionMultipleSim('');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setSelectedKeysSim(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   // Exportaciones del borrador
   const exportSimExcel = () => {
     if (!activo) return;
-    const mesAnio = format(fechaMesSimulado, 'MMMM - yyyy', { locale: es }).toUpperCase();
-    const row1 = [`${mesAnio} (SIMULACIÓN: ${activo.nombre})`];
-    const row2 = ['TIP', 'AGENTE', ...diasMes.map((d) => format(d, 'd'))];
-    const row3 = [
-      '',
-      '',
-      ...diasMes.map((d) => format(d, 'E', { locale: es }).charAt(0).toUpperCase()),
-    ];
-    const wsData: any[][] = [row1, row2, row3];
-
-    agentesOrdenados.forEach((ag) => {
-      wsData.push([
-        ag.placa,
-        ag.nombre,
-        ...diasMes.map((d) => matrizMesSim[ag.id!]?.[toFechaISO(d)]?.valor || 'L'),
-      ]);
-    });
-
-    const ws = xlsx.utils.aoa_to_sheet(wsData);
-    const wb = xlsx.utils.book_new();
-    xlsx.utils.book_append_sheet(wb, ws, 'Simulacion');
-    xlsx.writeFile(
-      wb,
-      `simulacion_${activo.anio}_${String(mesSeleccionado + 1).padStart(2, '0')}.xlsx`
-    );
+    setExportFormatSim('excel');
+    setExportModalOpenSim(true);
   };
 
   const exportSimPDF = () => {
     if (!activo) return;
-    const docPdf = new jsPDF('landscape') as jsPDFWithAutoTable;
-    docPdf.text(
-      `SIMULACIÓN [${activo.nombre}] - ${format(fechaMesSimulado, 'MMMM yyyy', { locale: es }).toUpperCase()}`,
-      14,
-      15
-    );
-    const headers = ['TIP', 'Agente', ...diasMes.map((d) => format(d, 'd'))];
-    const body = agentesOrdenados.map((ag) => [
-      ag.placa,
-      ag.nombre,
-      ...diasMes.map((d) => matrizMesSim[ag.id!]?.[toFechaISO(d)]?.valor || 'L'),
-    ]);
-    docPdf.autoTable({
-      head: [headers],
-      body,
-      startY: 20,
-      styles: { fontSize: 7.5, cellPadding: 1 },
-      columnStyles: { 0: { cellWidth: 14 }, 1: { cellWidth: 34 } },
+    setExportFormatSim('pdf');
+    setExportModalOpenSim(true);
+  };
+
+  const handleConfirmarExportSim = ({
+    formato,
+    mesesSeleccionados,
+    columnasResumen,
+  }: {
+    formato: 'excel' | 'pdf';
+    mesesSeleccionados: number[];
+    columnasResumen: ColumnasResumenExport;
+  }) => {
+    if (!activo) return;
+    const ctx = {
+      agentes: activo.agentes,
+      grupos: activo.grupos,
+      config: activo.config,
+      ausencias: activo.ausencias,
+      extras: [],
+      turnosImportados: activo.turnosImportados || [],
+    };
+    const mesesData: MesExportData[] = mesesSeleccionados.map((mIdx) => {
+      const fMes = new Date(activo.anio, mIdx, 1);
+      const dias = eachDayOfInterval({
+        start: startOfMonth(fMes),
+        end: endOfMonth(fMes),
+      });
+      const esActual = mIdx === mesSeleccionado;
+      const matriz = esActual ? matrizMesSim : resolverMesCompleto(fMes, ctx);
+      const cMes = esActual
+        ? contadoresMesSim
+        : calcularContadoresPeriodo(startOfMonth(fMes), endOfMonth(fMes), ctx);
+      const mesAnio = format(fMes, 'MMMM - yyyy', { locale: es }).toUpperCase();
+      return {
+        fechaMes: fMes,
+        daysInMonth: dias,
+        matrizMes: matriz,
+        contadoresMes: cMes,
+        contadoresAnio: contadoresAnualesSim,
+        titulo: `${mesAnio} (SIMULACIÓN: ${activo.nombre})`,
+      };
     });
-    docPdf.save(
-      `simulacion_${activo.anio}_${String(mesSeleccionado + 1).padStart(2, '0')}.pdf`
+
+    const baseNombre =
+      mesesData.length === 1
+        ? `simulacion_${activo.anio}_${String(mesesSeleccionados[0] + 1).padStart(2, '0')}`
+        : `simulacion_${activo.anio}_${mesesData.length}meses`;
+
+    if (formato === 'excel') {
+      exportarMesesExcel(mesesData, agentesOrdenados, {
+        config: activo.config,
+        columnasResumen,
+        nombreArchivo: `${baseNombre}.xlsx`,
+      });
+    } else {
+      exportarMesesPDF(mesesData, agentesOrdenados, {
+        config: activo.config,
+        columnasResumen,
+        nombreArchivo: `${baseNombre}.pdf`,
+      });
+    }
+    toast.success(
+      `Simulación exportada en ${formato.toUpperCase()} (${mesesData.length} ${
+        mesesData.length === 1 ? 'mes' : 'meses'
+      }).`
     );
   };
 
@@ -502,18 +685,18 @@ export default function Simulador() {
   }
 
   return (
-    <div className="space-y-4 flex flex-col h-full">
-      {/* Cabecera Aislada de Simulación (compacta) */}
-      <div className="bg-fuchsia-950/25 border border-fuchsia-500/30 rounded px-3 py-2 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-2 shrink-0">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <div className="bg-fuchsia-500/20 border border-fuchsia-500/40 p-1.5 rounded text-fuchsia-300">
-            <FlaskConical size={15} />
+    <div className={`space-y-2.5 flex flex-col ${subTab === 'cuadrante' ? 'h-full' : 'pb-6'}`}>
+      {/* Cabecera Aislada de Simulación (ultracompacta) */}
+      <div className="bg-fuchsia-950/25 border border-fuchsia-500/30 rounded px-2.5 py-1.5 flex flex-wrap justify-between items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2">
+          <div className="bg-fuchsia-500/20 border border-fuchsia-500/40 p-1 rounded text-fuchsia-300">
+            <FlaskConical size={14} />
           </div>
-          <h1 className="text-xs font-bold text-slate-100 uppercase tracking-widest">
+          <h1 className="text-[11px] font-bold text-slate-100 uppercase tracking-widest">
             Simulador
           </h1>
-          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40 font-bold">
-            AISLADO (NO TOCA OFICIAL)
+          <span className="text-[8px] font-mono px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40 font-bold hidden sm:inline">
+            AISLADO
           </span>
         </div>
 
@@ -522,11 +705,18 @@ export default function Simulador() {
             <select
               aria-label="Seleccionar simulación"
               value={activo?.id || ''}
-              onChange={(e) => {
-                if (sinGuardar && !confirm('Tienes cambios sin guardar en este borrador. ¿Cambiar igualmente?')) {
-                  return;
+              onChange={async (e) => {
+                const nextId = e.target.value;
+                if (sinGuardar) {
+                  const ok = await confirm({
+                    title: 'Cambios sin guardar',
+                    description: 'Tienes cambios sin guardar en este borrador. ¿Cambiar de simulación igualmente?',
+                    confirmLabel: 'Cambiar igualmente',
+                    variant: 'danger',
+                  });
+                  if (!ok) return;
                 }
-                const sel = escenarios.find((s) => s.id === e.target.value);
+                const sel = escenarios.find((s) => s.id === nextId);
                 if (sel) {
                   setActivo(JSON.parse(JSON.stringify(sel)));
                   setSinGuardar(false);
@@ -627,51 +817,51 @@ export default function Simulador() {
               <button
                 type="button"
                 onClick={() => setSubTab('reglas')}
-                className={`flex items-center gap-2 px-4 py-2.5 text-[11px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
                   subTab === 'reglas'
                     ? 'border-fuchsia-500 text-fuchsia-300 bg-fuchsia-500/10'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Sliders size={14} /> 1. Reglas y Efectivos
+                <Sliders size={13} /> 1. Reglas y Efectivos
               </button>
               <button
                 type="button"
                 onClick={() => setSubTab('ciclos')}
-                className={`flex items-center gap-2 px-4 py-2.5 text-[11px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
                   subTab === 'ciclos'
                     ? 'border-fuchsia-500 text-fuchsia-300 bg-fuchsia-500/10'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Repeat size={14} /> 2. Ciclos del Escenario
+                <Repeat size={13} /> 2. Ciclos del Escenario
               </button>
               <button
                 type="button"
                 onClick={() => setSubTab('cuadrante')}
-                className={`flex items-center gap-2 px-4 py-2.5 text-[11px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
                   subTab === 'cuadrante'
                     ? 'border-fuchsia-500 text-fuchsia-300 bg-fuchsia-500/10'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Calendar size={14} /> 3. Cuadrante ({activo.anio})
+                <Calendar size={13} /> 3. Cuadrante ({activo.anio})
               </button>
               <button
                 type="button"
                 onClick={() => setSubTab('anual')}
-                className={`flex items-center gap-2 px-4 py-2.5 text-[11px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-mono font-bold uppercase tracking-wider border-b-2 transition-colors ${
                   subTab === 'anual'
                     ? 'border-fuchsia-500 text-fuchsia-300 bg-fuchsia-500/10'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <BarChart3 size={14} /> 4. Equilibrio Anual ({activo.anio})
+                <BarChart3 size={13} /> 4. Equilibrio Anual ({activo.anio})
               </button>
             </div>
 
-            <div className="flex items-center gap-2 py-1.5 font-mono text-[10px]">
-              <span className="text-slate-400">Año simulado:</span>
+            <div className="flex items-center gap-1.5 py-1 font-mono text-[10px]">
+              <span className="text-slate-400">Año:</span>
               <input
                 type="number"
                 min={2024}
@@ -685,7 +875,7 @@ export default function Simulador() {
                     return d;
                   });
                 }}
-                className="w-20 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-center font-bold text-fuchsia-300 outline-none"
+                className="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-center font-bold text-fuchsia-300 outline-none"
               />
             </div>
           </div>
@@ -707,13 +897,13 @@ export default function Simulador() {
 
           {/* SUB-PESTAÑA 1: REGLAS Y EFECTIVOS DEL ESCENARIO */}
           {subTab === 'reglas' && (
-            <div className="space-y-4 overflow-y-auto pr-1">
+            <div className="space-y-3">
               {/* Barra rápida para contraponer grupos según la longitud exacta de su ciclo */}
               {activo.grupos.length >= 2 && (
-                <div className="bg-slate-900/60 border border-indigo-500/30 rounded px-3.5 py-2.5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 font-mono text-[10px]">
+                <div className="bg-slate-900/60 border border-indigo-500/30 rounded px-3 py-1.5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 font-mono text-[10px]">
                   <div className="text-slate-300">
-                    <strong className="text-indigo-300 uppercase">¿Huecos en fines de semana al cambiar de ciclo?</strong>{' '}
-                    Ajusta las fechas de inicio para que los grupos se alternen a mitad exacta de su ciclo (ej. 5 días en 6x4, 7 días en 7x7).
+                    <strong className="text-indigo-300 uppercase">¿Huecos al cambiar de ciclo?</strong>{' '}
+                    Ajusta inicios a mitad exacta del ciclo (ej. 5d en 6x4, 7d en 7x7).
                   </div>
                   <button
                     type="button"
@@ -741,7 +931,7 @@ export default function Simulador() {
                         return d;
                       });
                     }}
-                    className="bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-1.5 rounded font-bold uppercase tracking-wider shrink-0 transition-colors"
+                    className="bg-indigo-600 hover:bg-indigo-500 text-white px-2.5 py-1 rounded font-bold uppercase tracking-wider shrink-0 transition-colors"
                   >
                     Contraponer Grupos (Sin Huecos)
                   </button>
@@ -749,7 +939,7 @@ export default function Simulador() {
               )}
 
               {/* Reglas de Grupos */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
                 {activo.grupos.map((g, gIdx) => {
                   const planVac = (activo.config.plan_vacaciones || []).find(
                     (p) => p.id_grupo === g.id
@@ -759,9 +949,9 @@ export default function Simulador() {
                   return (
                     <div
                       key={g.id || gIdx}
-                      className="bg-slate-900/50 border border-slate-800 rounded p-4 space-y-3 font-mono text-[11px]"
+                      className="bg-slate-900/50 border border-slate-800 rounded p-2.5 space-y-2 font-mono text-[10px]"
                     >
-                      <div className="flex justify-between items-center border-b border-slate-800 pb-2">
+                      <div className="flex justify-between items-center border-b border-slate-800 pb-1.5">
                         <span className="font-bold text-indigo-300 uppercase text-xs">
                           {g.nombre}
                         </span>
@@ -928,10 +1118,10 @@ export default function Simulador() {
               </div>
 
               {/* Añadir Vigencia a mitad de año + Regla < 4 agentes */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <div className="bg-slate-900/50 border border-slate-800 rounded p-4 space-y-3 font-mono text-[10px]">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="bg-slate-900/50 border border-slate-800 rounded p-2.5 space-y-2 font-mono text-[10px]">
                   <h3 className="font-bold text-slate-200 uppercase tracking-widest">
-                    Simular Modificación a Mitad de Año (Vigencia Temporal)
+                    Simular Modificación a Mitad de Año (Vigencia)
                   </h3>
                   <form
                     onSubmit={(e) => {
@@ -1024,7 +1214,7 @@ export default function Simulador() {
                 </div>
 
                 {/* Reglas M/T del escenario */}
-                <div className="bg-slate-900/50 border border-slate-800 rounded p-4 space-y-3 font-mono text-[10px]">
+                <div className="bg-slate-900/50 border border-slate-800 rounded p-2.5 space-y-2 font-mono text-[10px]">
                   <div className="flex justify-between items-center">
                     <h3 className="font-bold text-slate-200 uppercase tracking-widest">
                       Regla de División M/T y Días sin División (&lt; Umbral)
@@ -1085,20 +1275,20 @@ export default function Simulador() {
 
               {/* Tabla de Efectivos en la Simulación */}
               <div className="bg-slate-900/50 border border-slate-800 rounded overflow-hidden">
-                <div className="px-4 py-2.5 bg-slate-900 border-b border-slate-800 flex justify-between items-center">
-                  <span className="text-[11px] font-bold text-slate-100 uppercase tracking-widest">
-                    Asignación Simulada de Efectivos (Prueba quién va Fijo L-V o con Semanas Fijas)
+                <div className="px-3 py-1.5 bg-slate-900 border-b border-slate-800 flex justify-between items-center">
+                  <span className="text-[10px] font-bold text-slate-100 uppercase tracking-widest">
+                    Asignación Simulada de Efectivos
                   </span>
                 </div>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left font-mono text-[11px] border-collapse">
-                    <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 text-[10px]">
+                  <table className="w-full text-left font-mono text-[10px] border-collapse">
+                    <thead className="bg-slate-950/60 border-b border-slate-800 text-slate-400 text-[9px]">
                       <tr>
-                        <th className="px-3 py-2">TIP / EFECTIVO</th>
-                        <th className="px-3 py-2">GRUPO SIMULADO</th>
-                        <th className="px-3 py-2">CICLO EN SIMULACIÓN</th>
-                        <th className="px-3 py-2">TURNO PREFERENTE</th>
-                        <th className="px-3 py-2">CAMBIO CICLO VERANO</th>
+                        <th className="px-2 py-1.5">TIP / EFECTIVO</th>
+                        <th className="px-2 py-1.5">GRUPO</th>
+                        <th className="px-2 py-1.5">CICLO EN SIMULACIÓN</th>
+                        <th className="px-2 py-1.5">TURNO PREF.</th>
+                        <th className="px-2 py-1.5">VERANO</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1111,16 +1301,16 @@ export default function Simulador() {
                             key={ag.id || idx}
                             className="border-b border-slate-800/50 hover:bg-fuchsia-500/5"
                           >
-                            <td className="px-3 py-2">
-                              <span className="font-bold text-indigo-300 mr-1.5">
+                            <td className="px-2 py-1.5 whitespace-nowrap">
+                              <span className="font-bold text-indigo-300 mr-1">
                                 #{ag.placa}
                               </span>
                               <span className="font-bold text-slate-100">{ag.nombre}</span>{' '}
-                              <span className="text-[9px] text-slate-400">
+                              <span className="text-[8px] text-slate-400">
                                 ({ag.categoria})
                               </span>
                             </td>
-                            <td className="px-3 py-2">
+                            <td className="px-2 py-1.5">
                               <select
                                 value={ag.id_grupo || ''}
                                 onChange={(e) =>
@@ -1129,7 +1319,7 @@ export default function Simulador() {
                                     return d;
                                   })
                                 }
-                                className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-200"
+                                className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] text-slate-200 max-w-[100px]"
                               >
                                 <option value="">SIN GRUPO</option>
                                 {activo.grupos.map((g) => (
@@ -1139,7 +1329,7 @@ export default function Simulador() {
                                 ))}
                               </select>
                             </td>
-                            <td className="px-3 py-2">
+                            <td className="px-2 py-1.5">
                               <select
                                 value={reg}
                                 onChange={(e) =>
@@ -1148,14 +1338,14 @@ export default function Simulador() {
                                     return d;
                                   })
                                 }
-                                className={`border rounded px-2 py-1 text-[10px] font-bold ${
+                                className={`border rounded px-1.5 py-0.5 text-[10px] font-bold max-w-[140px] ${
                                   reg !== '7x7_grupo'
                                     ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                                     : 'bg-slate-950 border-slate-700 text-slate-200'
                                 }`}
                               >
                                 <option value="7x7_grupo" className="bg-slate-950 text-slate-200">
-                                  SEGUIR CICLO DEL GRUPO
+                                  CICLO DEL GRUPO
                                 </option>
                                 {catalogoSim
                                   .filter((c) => c.id !== '7x7_grupo')
@@ -1252,7 +1442,7 @@ export default function Simulador() {
 
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] font-mono text-slate-400 hidden sm:inline">
-                    Clic en celda rota: Auto → M → T → L → V → AP
+                    Clic en cualquier casilla para editar
                   </span>
                   <button
                     type="button"
@@ -1272,18 +1462,21 @@ export default function Simulador() {
               </div>
 
               <div className="bg-slate-900/50 border border-slate-800 rounded flex-1 overflow-auto">
-                <table className="w-full text-left font-mono text-[10px] border-collapse min-w-[840px]">
+                <table className="w-full text-left font-mono text-[10px] border-collapse min-w-[780px]">
                   <thead className="bg-slate-900 sticky top-0 z-20">
                     <tr className="border-b border-slate-800 text-slate-400">
-                      <th className="px-2.5 py-1.5 font-bold uppercase border-r border-slate-800 sticky left-0 bg-slate-900 z-30 min-w-[165px]">
-                        Efectivo ({format(fechaMesSimulado, 'MMM yyyy', { locale: es })})
+                      <th className="px-2 py-1 font-bold uppercase border-r border-slate-800 sticky left-0 bg-slate-900 z-30 min-w-[140px]">
+                        {format(fechaMesSimulado, 'MMM yyyy', { locale: es })}
                       </th>
                       {diasMes.map((dia) => {
                         const fStr = toFechaISO(dia);
+                        const isHoy = fStr === todayISOSim;
                         const fest = getFestivoEnFecha(fStr, activo.config);
                         const sinS = getDiaSinServicioEnFecha(fStr, activo.config);
                         const wk = isWeekend(dia);
-                        const cls = fest
+                        const cls = isHoy
+                          ? 'bg-indigo-500/25 text-indigo-200 font-bold ring-1 ring-inset ring-indigo-400/60'
+                          : fest
                           ? 'bg-rose-500/25 text-rose-300 font-bold'
                           : sinS
                           ? 'bg-amber-500/25 text-amber-300 font-bold'
@@ -1293,26 +1486,31 @@ export default function Simulador() {
                         return (
                           <th
                             key={fStr}
-                            title={fest?.nombre || sinS?.motivo || ''}
-                            className={`px-0.5 py-1 text-center border-r border-slate-800 min-w-[24px] ${cls}`}
+                            title={isHoy ? 'HOY' : fest?.nombre || sinS?.motivo || ''}
+                            className={`px-0.5 py-1 text-center border-r border-slate-800 min-w-[20px] ${cls}`}
                           >
-                            <div className="text-[9px] uppercase">
+                            <div className="text-[8px] uppercase">
                               {format(dia, 'EEEEE', { locale: es })}
                             </div>
-                            <div>{format(dia, 'd')}</div>
+                            <div className="text-[9px]">{format(dia, 'd')}</div>
+                            {isHoy && (
+                              <span className="block text-[7px] leading-none font-bold text-indigo-300 tracking-tighter">
+                                HOY
+                              </span>
+                            )}
                           </th>
                         );
                       })}
-                      <th className="px-2 py-1 text-center border-r border-slate-800 text-slate-300 font-bold uppercase min-w-[60px]">
-                        Mes M/T
+                      <th className="px-1.5 py-1 text-center border-r border-slate-800 text-slate-300 font-bold uppercase min-w-[52px]">
+                        M/T
                       </th>
-                      <th className="px-2 py-1 text-center text-indigo-300 font-bold uppercase min-w-[52px]">
-                        H. Ord.
+                      <th className="px-1.5 py-1 text-center text-indigo-300 font-bold uppercase min-w-[44px]">
+                        H.Ord
                       </th>
                     </tr>
                   </thead>
                   <tbody>
-                    {agentesOrdenados.map((ag) => {
+                    {agentesOrdenados.map((ag, agIdx) => {
                       const { textoCorto, esCicloGrupo } = obtenerEtiquetaRegimen(
                         ag,
                         activo.grupos,
@@ -1323,9 +1521,9 @@ export default function Simulador() {
                           key={ag.id}
                           className="border-b border-slate-800/60 hover:bg-fuchsia-500/5"
                         >
-                          <td className="px-2.5 py-1 border-r border-slate-800 sticky left-0 bg-slate-950 z-10">
+                          <td className="px-2 py-1 border-r border-slate-800 sticky left-0 bg-slate-950 z-10">
                             <div className="flex justify-between items-center gap-1">
-                              <span className="font-bold text-slate-100 truncate max-w-[105px]">
+                              <span className="font-bold text-slate-100 truncate max-w-[90px]">
                                 {ag.nombre}
                               </span>
                               <span className="text-[8px] text-indigo-300">#{ag.placa}</span>
@@ -1353,11 +1551,14 @@ export default function Simulador() {
                               )}
                             </div>
                           </td>
-                          {diasMes.map((dia) => {
+                          {diasMes.map((dia, diaIdx) => {
                             const fStr = toFechaISO(dia);
+                            const isHoy = fStr === todayISOSim;
                             const c: CeldaResuelta | undefined =
                               matrizMesSim[ag.id!]?.[fStr];
                             const val = c?.valor || 'L';
+                            const cellKey = ag.id ? keyOfSim(ag.id, dia) : '';
+                            const isSelected = cellKey !== '' && selectedKeysSim.has(cellKey);
                             const bg =
                               val === 'M'
                                 ? 'bg-sky-500/15 text-sky-300 font-bold'
@@ -1376,10 +1577,38 @@ export default function Simulador() {
                             return (
                               <td
                                 key={fStr}
-                                onClick={() => handleToggleCeldaSimulada(ag.id!, dia)}
+                                onMouseDown={(e) => {
+                                  if (e.button !== 0 || !ag.id) return;
+                                  if (e.shiftKey && selectionAnchorSim) {
+                                    e.preventDefault();
+                                    seleccionarRectanguloSim(selectionAnchorSim, { agIdx, diaIdx });
+                                    setDragMovedSim(true);
+                                    return;
+                                  }
+                                  setSelectionAnchorSim({ agIdx, diaIdx });
+                                  setDragMovedSim(false);
+                                  setIsDraggingSelectSim(true);
+                                }}
+                                onMouseEnter={() => {
+                                  if (!isDraggingSelectSim || !selectionAnchorSim) return;
+                                  if (selectionAnchorSim.agIdx !== agIdx || selectionAnchorSim.diaIdx !== diaIdx) {
+                                    setDragMovedSim(true);
+                                    seleccionarRectanguloSim(selectionAnchorSim, { agIdx, diaIdx });
+                                  }
+                                }}
+                                onClick={(e) => {
+                                  if (e.shiftKey || dragMovedSim) {
+                                    setDragMovedSim(false);
+                                    return;
+                                  }
+                                  setSelectedKeysSim(new Set());
+                                  abrirModalCeldaSim(ag, dia);
+                                }}
                                 title={c?.detalle}
                                 className={`border-r border-slate-800/50 text-center cursor-pointer hover:bg-slate-800 py-2 select-none ${bg} ${
                                   c?.esManual ? 'border-t-2 border-t-fuchsia-400' : ''
+                                } ${isHoy && !isSelected ? 'ring-1 ring-inset ring-indigo-500/35' : ''} ${
+                                  isSelected ? 'ring-2 ring-inset ring-amber-400 bg-amber-500/20' : ''
                                 }`}
                               >
                                 {val === 'L' && !c?.esManual ? '' : val}
@@ -1450,78 +1679,88 @@ export default function Simulador() {
 
           {/* SUB-PESTAÑA 3: EQUILIBRIO ANUAL COMPLETO */}
           {subTab === 'anual' && (
-            <div className="bg-slate-900/50 border border-slate-800 rounded overflow-auto">
-              <table className="w-full text-left font-mono text-[11px] border-collapse">
-                <thead className="bg-slate-900 border-b border-slate-800 text-slate-400 text-[10px]">
-                  <tr>
-                    <th className="px-3 py-2.5">EFECTIVO</th>
-                    <th className="px-3 py-2.5">CONFIGURACIÓN SIMULADA</th>
-                    <th className="px-3 py-2.5 text-center text-sky-300">MAÑANAS (M)</th>
-                    <th className="px-3 py-2.5 text-center text-amber-300">TARDES (T)</th>
-                    <th className="px-3 py-2.5 text-center text-purple-300">NOCHES (N)</th>
-                    <th className="px-3 py-2.5 text-center">TOTAL JORNADAS</th>
-                    <th className="px-3 py-2.5 text-center text-indigo-300">
-                      HORAS ORDINARIAS
-                    </th>
-                    <th className="px-3 py-2.5 text-center text-teal-300">VACACIONES (V)</th>
-                    <th className="px-3 py-2.5 text-center">AP USADOS</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {agentesOrdenados.map((ag) => {
-                    const c = ag.id ? contadoresAnualesSim[ag.id] : undefined;
-                    const { textoCorto } = obtenerEtiquetaRegimen(
-                      ag,
-                      activo.grupos,
-                      activo.config
-                    );
-                    return (
-                      <tr
-                        key={ag.id}
-                        className="border-b border-slate-800/50 hover:bg-fuchsia-500/5"
-                      >
-                        <td className="px-3 py-2.5">
-                          <span className="text-indigo-300 font-bold mr-1.5">
-                            #{ag.placa}
-                          </span>
-                          <span className="text-slate-100 font-bold">{ag.nombre}</span>
-                        </td>
-                        <td className="px-3 py-2.5 text-[10px] text-slate-300">
-                          {textoCorto}
-                          {ag.turno_fijo_preferente && ag.turno_fijo_preferente !== 'AUTO'
-                            ? ` · Solo ${ag.turno_fijo_preferente}`
-                            : ''}
-                          {ag.exento_cambio_ciclo ? ' · Semanas Fijas' : ''}
-                        </td>
-                        <td className="px-3 py-2.5 text-center font-bold text-sky-300">
-                          {c?.diasM ?? 0}
-                        </td>
-                        <td className="px-3 py-2.5 text-center font-bold text-amber-300">
-                          {c?.diasT ?? 0}
-                        </td>
-                        <td className="px-3 py-2.5 text-center font-bold text-purple-300">
-                          {c?.diasN ?? 0}
-                        </td>
-                        <td className="px-3 py-2.5 text-center font-bold text-slate-100">
-                          {c?.diasTrabajados ?? 0}
-                        </td>
-                        <td className="px-3 py-2.5 text-center font-bold text-indigo-300">
-                          {(c?.horasOrdinarias ?? 0).toFixed(1)} h
-                        </td>
-                        <td className="px-3 py-2.5 text-center text-teal-300 font-bold">
-                          {c?.vacacionesConsumidas ?? 0} d
-                        </td>
-                        <td className="px-3 py-2.5 text-center text-slate-300">
-                          {c?.apConsumidos ?? 0} / {ag.asuntos_propios_total}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <TabAnualSimulador
+              agentesOrdenados={agentesOrdenados}
+              contadoresAnualesSim={contadoresAnualesSim}
+              grupos={activo.grupos}
+              config={activo.config}
+            />
           )}
         </>
+      )}
+
+      {/* Barra flotante de edición múltiple simulada */}
+      {subTab === 'cuadrante' && selectedKeysSim.size > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-amber-500/40 rounded-2xl shadow-2xl px-4 py-2.5 flex flex-wrap items-center gap-2 backdrop-blur-md">
+          <span className="text-[11px] font-mono font-bold text-amber-300 mr-1">
+            {selectedKeysSim.size} casilla{selectedKeysSim.size > 1 ? 's' : ''}
+          </span>
+          {(['M', 'T', 'N', 'L', 'V', 'AP'] as const).map((cod) => (
+            <button
+              key={cod}
+              type="button"
+              onClick={() => aplicarTurnoSeleccionMultipleSim(cod)}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono font-bold text-slate-100 transition-colors"
+            >
+              {cod}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => aplicarTurnoSeleccionMultipleSim('')}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-amber-500/30 text-[10px] font-mono font-bold text-amber-300 transition-colors"
+          >
+            Auto
+          </button>
+          <button
+            type="button"
+            onClick={abrirModalSeleccionMultipleSim}
+            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-[10px] font-mono font-bold text-white transition-colors"
+          >
+            Más códigos...
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedKeysSim(new Set())}
+            className="p-1 text-slate-400 hover:text-white"
+            title="Limpiar selección (Esc)"
+          >
+            <X size={14} />
+          </button>
+          <span className="hidden md:inline text-[9px] font-mono text-slate-500 ml-1">
+            Atajos: M T N L V · Supr=Auto · Esc
+          </span>
+        </div>
+      )}
+
+      {/* Modal Compartido de Edición de Casilla Simulada */}
+      <EditorCeldas
+        open={editorOpenSim}
+        onClose={() => setEditorOpenSim(false)}
+        cells={editorCellsSim}
+        titlePrefix="Editar Casilla Simulada"
+        celdaActual={
+          editorCellsSim.length === 1 && editorCellsSim[0].agente.id
+            ? matrizMesSim[editorCellsSim[0].agente.id]?.[toFechaISO(editorCellsSim[0].fecha)]
+            : undefined
+        }
+        enableAusenciasExtras={false}
+        onAplicarCodigo={(codigo, fechaFinRango) =>
+          aplicarCodigoSimACeldas(editorCellsSim, codigo, fechaFinRango)
+        }
+      />
+
+      {/* Modal Opciones de Exportación Simulada */}
+      {activo && (
+        <ModalExportar
+          open={exportModalOpenSim}
+          onClose={() => setExportModalOpenSim(false)}
+          formatoInicial={exportFormatSim}
+          anio={activo.anio}
+          mesActualIdx={mesSeleccionado}
+          mostrarColumnaExtras={false}
+          onConfirmar={handleConfirmarExportSim}
+        />
       )}
 
       {/* Modal Crear Nueva Simulación */}

@@ -1,17 +1,44 @@
-# Estado del Proyecto - Cuadrante PL
+# Estado del Proyecto — Cuadrante-PL
+
+**Última actualización:** 06/12/2026  
+**Repositorio:** `https://github.com/danielayuntnumancia-dotcom/Cuadrante-PL` (`main`)  
+**Producción Firebase:** `https://cuadrantepl.web.app` (Proyecto `cuadrantepl`)
+
+---
 
 ## Logros de esta sesión
-- **Documentación y Contexto Persistente (`SPEC.md`, `AGENTS.md`, `tasks/plan.md`, `tasks/todo.md`)**: Documentadas todas las reglas operativas reales de Jefatura, jerarquía de 5 niveles y arquitectura del motor único.
-- **Motor Único Centralizado (`src/lib/scheduleEngine.ts`)**:
-  - Jerarquía estricta de 5 niveles: Nivel 1 (Edición manual/Excel aislada por casilla sin mover turnos de compañeros) → Nivel 2 (Bajas/Comisiones/Excedencias de Plantilla y Ausencias) → Nivel 3 (Días/rangos sin servicio) → Nivel 4 (Vacaciones de verano y cobertura) → Nivel 5 (Ciclo base + reparto dinámico M/T).
-  - Regla de 3 efectivos sin división (y festivos, sábados y domingos `< 4` efectivos): siempre en turno de **Tarde (`T`)**, nunca 3 en Mañana.
-  - Cálculo de horas ordinarias, horas extras (`h` y `€`) y **Control de Festivos Oficiales** (trabajados vs. coincidentes con libranza semanal).
-- **Catálogo Unificado de Ciclos Editables (`src/components/GestorCiclos.tsx`)**: Edición completa de los ciclos base (`Ciclo 7x7 Policial`, `Fijo de Mañana`, `Fijo de Tarde` — festivos, sábados, domingos, cómputo M/T) y creación libre de nuevos ciclos (`6x4` AUTO, `6x6`, `5x5`, `4x4`, `Q5`, secuencias).
-- **Plantilla y Situaciones Especiales (`src/pages/Plantilla.tsx`)**: CRUD completo de Grupos Policiales, asignación libre de ciclo y turno preferente (`M`/`T`/`N`) por efectivo, exención individual de cambio de ciclo (`Semanas Fijas`), overrides individuales de festivos/fines de semana, asignaciones temporales acotadas por fechas, saldos anuales y columna de **Extras anuales (`h / €`)**.
-- **Laboratorio de Simulaciones (`src/pages/Simulador.tsx`)**: Entorno aislado en Firestore (`simulaciones`) para preparar calendarios futuros (ej. 2027) con botón **Contraponer Grupos (Sin Huecos)**, fila de cobertura diaria `M/T` y horas ordinarias mensuales.
-- **Panel Resumen (`src/pages/Dashboard.tsx`) y Cuadrante (`src/pages/Cuadrante.tsx`)**: Vista limpia centrada en el desglose anual por efectivo, control de festivos trabajados vs. en libranza con scroll completo, exportación para Intervención, menú lateral plegable y `H. Ord.` / `Extras Mes (h/€)`.
 
-## Tareas pendientes para la próxima sesión
-1. **Optimización visual del apartado Simulador (`src/pages/Simulador.tsx`)**: Compactar bloques y aprovechar mejor el ancho/alto de pantalla en las sub-pestañas de reglas y cuadrante simulado.
-2. **Seguridad en Firestore (`firestore.rules`)**: Restringir lectura y escritura exclusivamente al correo administrador autorizado.
-3. **Despliegue a Producción (`firebase deploy`)**: Compilar (`npm run build`) y publicar en Firebase Hosting una vez validados todos los ajustes en `localhost:3000`.
+1. **Mejoras de UX, Edición Rápida, Ficha de Agente y Modularización (Fases A–F):**
+   - **Toasts, Confirmaciones y Deshacer:** Creado `src/components/ui/feedback.tsx` y montado en `src/App.tsx`, sustituyendo todos los `alert()` / `confirm()` nativos en `Cuadrante.tsx`, `Simulador.tsx`, `Plantilla.tsx` y `Configuracion.tsx`, con botón **Deshacer** en ediciones manuales, restaurar mes y borrado de ausencias/extras.
+   - **Edición rápida y multi-selección en cuadrícula:** Creado `src/components/cuadrante/EditorCeldas.tsx` con soporte para selección múltiple (`Shift + clic` o arrastre), barra flotante inferior, atajos de teclado (`M`, `T`, `N`, `L`, `V`, `Supr`, `Esc`) y resaltado de la columna **HOY**.
+   - **Edición directa de Horas Extras y Ausencias:** Botón de edición inline en ausencias y servicios extraordinarios con recálculo automático de horas e importe `€`.
+   - **Ficha completa del Agente:** Creado `src/components/plantilla/FichaAgenteModal.tsx` accesible desde **Plantilla** y **Cuadrante**, con balance anual en vivo e historial de extras, ausencias y períodos.
+   - **Modularización:** Extraídos subcomponentes en `src/components/cuadrante/`, `src/components/plantilla/`, `src/components/configuracion/`, `src/components/simulador/` y `src/lib/cuadranteExports.ts`.
+   - **Seguridad:** Endurecidas `firestore.rules` y `ProtectedRoute` (`src/lib/authConfig.ts`, `src/App.tsx`) para permitir el acceso exclusivamente a `daniel.ayuntnumancia@gmail.com`.
+
+2. **Ciclos Compuestos Plurisemanales y Selector de Ciclo Activo:**
+   - Extendido `DefinicionCiclo` en `src/types/index.ts` (`type: 'simple' | 'compound'`, `pattern?: (0 | 1)[]`) y la proyección en `src/lib/scheduleEngine.ts`.
+   - Creado `src/components/ciclos/EditorCicloCompuesto.tsx` dentro de `GestorCiclos.tsx` con presets (`Q3`, `Q5`, `3-2/3-2/2-2`, `4-2/4-3`), constructor por tramos, cuadrícula semanal editable de 7 columnas y resumen anual en vivo.
+   - Añadido indicador y selector de ciclo activo en `Cuadrante.tsx` / `ModalCambioCiclo.tsx` y botón de activación en `Configuracion.tsx`, asegurando la continuidad entre diciembre y enero (`isInversionCicloActivaEnFecha`).
+
+3. **Reglas Operativas de Cobertura y Equidad en `scheduleEngine.ts`:**
+   - Garantía obligatoria de al menos **2 agentes en turno de Tarde (`T`) los viernes, sábados y domingos (`V/S/D`)**, con **libranza compensatoria automática entre lunes y jueves (`L–J`)** y reparto equitativo de descansos de fin de semana entre todos los agentes.
+   - Unificado `calcularContadoresPeriodo` con `resolverMesCompleto` para que Simulador, Resumen, Plantilla y Ficha coincidan al 100 % con el cuadrante mensual.
+   - Priorización de turno de Tarde cuando el turno de Mañana ya está cubierto (p. ej. por el Jefe de Policía) y la Tarde está vacía.
+
+4. **Exportación Estilizada PDF y Excel (`xlsx-js-style`) + Selector de Año:**
+   - Rediseñado `src/lib/cuadranteExports.ts` con título centrado, doble cabecera azul marino/rojo en festivos, columnas de festivos enmarcadas en rojo, paleta pastel de impresión y leyenda inferior con horarios reales.
+   - Añadido `ModalExportar.tsx` para elegir **meses del año** (cada mes en hoja/página separada) y activar/desactivar **columnas de resumen** (`Mes M/T`, `H. Ord.`, `AP Disp.`, `Vac.`, `Extras`).
+   - Añadida exportación PDF y Excel del **Desglose Individual por Efectivo** en `Dashboard.tsx` y unificado su selector de años.
+
+5. **Verificación y Despliegue en Firebase:**
+   - `npm run lint` (`tsc --noEmit`) y `npm run build` completados sin errores.
+   - Desplegadas `firestore.rules` y Hosting (`dist/`) en `https://cuadrantepl.web.app`.
+
+---
+
+## Tareas pendientes para la próxima
+
+- Validar en producción (`https://cuadrantepl.web.app`) el flujo diario con datos reales (especialmente ciclos `Q3`/`Q5`, exportaciones multi-mes y acceso autenticado).
+- *(Opcional)* Valorar dividir el bundle JS (`code-splitting` en Vite) si se desea reducir la advertencia de tamaño de chunk en `npm run build`.
+- *(Opcional)* Añadir un segundo correo autorizado en `firestore.rules` y `src/lib/authConfig.ts` únicamente si Jefatura necesitara otra cuenta de acceso.

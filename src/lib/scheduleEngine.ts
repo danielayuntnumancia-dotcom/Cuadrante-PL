@@ -1,4 +1,5 @@
 import {
+  addDays,
   differenceInCalendarDays,
   eachDayOfInterval,
   endOfMonth,
@@ -7,6 +8,7 @@ import {
   isWeekend,
   parseISO,
   startOfMonth,
+  startOfWeek,
 } from 'date-fns';
 import {
   Agente,
@@ -170,6 +172,36 @@ export function getRegimenEfectivo(agente: Agente): RegimenTurno {
   return agente.regimen_turno || '7x7_grupo';
 }
 
+/**
+ * Agrupa por régimen fijo / grupo de trabajo y ordena por número de TIP.
+ */
+export function ordenarAgentesPorGrupoYTIP(
+  agentes: Agente[],
+  grupos: Grupo[]
+): Agente[] {
+  const mapaGrupo = new Map<string, string>(
+    grupos.map((g): [string, string] => [g.id || '', g.nombre || ''])
+  );
+
+  return [...agentes].sort((a, b) => {
+    const regA = getRegimenEfectivo(a) !== '7x7_grupo' ? 0 : 1;
+    const regB = getRegimenEfectivo(b) !== '7x7_grupo' ? 0 : 1;
+    if (regA !== regB) return regA - regB;
+
+    if (regA === 1) {
+      const gA = mapaGrupo.get(a.id_grupo) || 'ZZZ';
+      const gB = mapaGrupo.get(b.id_grupo) || 'ZZZ';
+      const cmpGrupo = gA.localeCompare(gB, undefined, { numeric: true, sensitivity: 'base' });
+      if (cmpGrupo !== 0) return cmpGrupo;
+    }
+
+    return (
+      (a.placa || '').localeCompare(b.placa || '', undefined, { numeric: true, sensitivity: 'base' }) ||
+      (a.nombre || '').localeCompare(b.nombre || '')
+    );
+  });
+}
+
 export interface PerfilAgenteEnFecha {
   idGrupo: string;
   regimenId: string;
@@ -274,6 +306,31 @@ export function getVigenciaActiva(
     .filter((v) => v.fecha_desde <= fechaStr)
     .sort((a, b) => a.fecha_desde.localeCompare(b.fecha_desde));
   return validas.length > 0 ? validas[validas.length - 1] : null;
+}
+
+/**
+ * Determina si la inversión de ciclo está activa en una fecha concreta
+ * teniendo en cuenta tanto las vigencias como el cambio de ciclo del grupo.
+ */
+export function isInversionCicloActivaEnFecha(
+  grupo: Grupo,
+  fechaStr: string
+): boolean {
+  const vig = getVigenciaActiva(grupo, fechaStr);
+  if (vig) {
+    if (vig.invertir_ciclo) return true;
+    return !!(
+      grupo.cambio_ciclo_activo &&
+      grupo.fecha_cambio_ciclo &&
+      fechaStr >= grupo.fecha_cambio_ciclo &&
+      vig.fecha_desde <= grupo.fecha_cambio_ciclo
+    );
+  }
+  return !!(
+    grupo.cambio_ciclo_activo &&
+    grupo.fecha_cambio_ciclo &&
+    fechaStr >= grupo.fecha_cambio_ciclo
+  );
 }
 
 export function estaGrupoEnVacaciones(
@@ -477,22 +534,60 @@ function evaluarCicloEnFecha(
     };
   }
 
-  // Fecha de arranque de referencia (propia del agente > vigencia > grupo > 1 enero)
+  // Fecha de arranque de referencia (propia del agente > vigencia > grupo > ancla fija)
   const fechaRefStr =
     agente.patron_inicio_individual ||
     vigencia?.patron_inicio ||
     grupo?.patron_inicio ||
-    `${fecha.getFullYear()}-01-01`;
+    '2026-01-01';
 
   const invertirActivo = !perfil.exentoCambioCiclo
     ? vigencia
-      ? !!vigencia.invertir_ciclo
+      ? !!vigencia.invertir_ciclo ||
+        !!(
+          grupo?.cambio_ciclo_activo &&
+          grupo?.fecha_cambio_ciclo &&
+          fechaStr >= grupo.fecha_cambio_ciclo &&
+          vigencia.fecha_desde <= grupo.fecha_cambio_ciclo
+        )
       : !!(
           grupo?.cambio_ciclo_activo &&
           grupo?.fecha_cambio_ciclo &&
           fechaStr >= grupo.fecha_cambio_ciclo
         )
     : false;
+
+  // Modo Compuesto plurisemanal (pattern binario: 1 = Trabajo, 0 = Libre)
+  if (ciclo.type === 'compound' && ciclo.pattern && ciclo.pattern.length > 0) {
+    const pattern = ciclo.pattern;
+    const total = pattern.length;
+    let diff = differenceInCalendarDays(fecha, parseISO(fechaRefStr));
+    if (invertirActivo) diff += Math.floor(total / 2);
+
+    const pos = ((diff % total) + total) % total;
+    if (pattern[pos] === 0) {
+      return {
+        paso: 'L',
+        longitudCiclo: total,
+        detalle: perfil.exentoCambioCiclo
+          ? `Descanso ${ciclo.nombre} (Día ${pos + 1}/${total} — exento cambio ciclo)`
+          : `Descanso ${ciclo.nombre} (Día ${pos + 1}/${total})`,
+      };
+    }
+
+    const pasoComp: PasoSecuenciaCiclo =
+      perfil.turnoFijoPreferente !== 'AUTO'
+        ? perfil.turnoFijoPreferente
+        : ciclo.turno_trabajo || 'AUTO';
+
+    return {
+      paso: pasoComp,
+      longitudCiclo: total,
+      detalle: perfil.exentoCambioCiclo
+        ? `Servicio ${ciclo.nombre} (Día ${pos + 1}/${total} — exento cambio ciclo)`
+        : `Servicio ${ciclo.nombre} (Día ${pos + 1}/${total})`,
+    };
+  }
 
   // Modo 2: Bloques Trabajo × Descanso (ej. 7x7, 6x6, 5x5, 4x4, 6x4)
   if (ciclo.modo === 'bloques') {
@@ -562,11 +657,15 @@ function ordenarAgentesEstable(lista: Agente[]): Agente[] {
  */
 export function resolverDiaCompleto(
   fecha: Date,
-  ctx: MotorContexto
+  ctx: MotorContexto,
+  equidadFindePrevios?: Record<string, { findTrabajados: number; diasTrabajados: number }>,
+  omitirRefuerzoFinde?: boolean
 ): Record<string, CeldaResuelta> {
   const { agentes, grupos, config, ausencias, turnosImportados } = ctx;
   const catalogoCiclos = obtenerCatalogoCiclos(config);
   const fechaStr = toFechaISO(fecha);
+  const diaSemanaNum = fecha.getDay();
+  const esFindeVSD = diaSemanaNum === 5 || diaSemanaNum === 6 || diaSemanaNum === 0;
   const festivoHoy = getFestivoEnFecha(fechaStr, config);
   const sinServicioHoy = getDiaSinServicioEnFecha(fechaStr, config);
   const minAgentes = config?.reglas_turnos?.min_agentes_division_mt ?? 4;
@@ -582,6 +681,7 @@ export function resolverDiaCompleto(
   const fijosM: Agente[] = [];
   const fijosT: Agente[] = [];
   const fijosN: Agente[] = [];
+  const libresPorCicloFinde: Agente[] = [];
 
   interface CandidatoAuto {
     agente: Agente;
@@ -800,6 +900,15 @@ export function resolverDiaCompleto(
 
     // NIVEL 5: Resolución normal según el paso del ciclo ('L' | 'M' | 'T' | 'N' | 'AUTO')
     if (evalCiclo.paso === 'L') {
+      if (
+        esFindeVSD &&
+        usaCicloDeGrupo &&
+        ciclo.suma_operativo_grupo &&
+        agente.trabaja_sabados_override !== false &&
+        agente.trabaja_domingos_override !== false
+      ) {
+        libresPorCicloFinde.push(agente);
+      }
       resultado[agente.id] = {
         valor: 'L',
         origen: usaCicloDeGrupo ? 'automatico' : 'fijo_lv',
@@ -889,11 +998,28 @@ export function resolverDiaCompleto(
     const permitirDivision =
       vigenciaRef?.division_mt !== undefined ? vigenciaRef.division_mt : true;
 
+    const yaEnM = Object.values(resultado).filter((c) => c.valor === 'M').length;
+    const yaEnT = Object.values(resultado).filter((c) => c.valor === 'T').length;
+
     if (totalOperativosHoy < minAgentes || !permitirDivision) {
       let turnoUnico = ordenados[0]?.turnoGrupoReducidoVerano || turnoDiaSinDivision;
-      // Regla operativa: nunca 3 agentes juntos en Mañana (M);
-      // si hay 3 agentes sin división o es festivo/fin de semana con <4 agentes, van a Tarde (T).
-      if (festivoHoy || isWeekend(fecha) || totalOperativosHoy >= 3) {
+      // Regla operativa de mínimos:
+      // - 1 único agente cualquier día (incluido festivo/finde) y sin otro en T -> siempre Mañana (M).
+      // - Si Mañana ya tiene al menos 1 efectivo (ej. Jefe L-V en M) y Tarde está vacía (0),
+      //   y hay >= 2 operativos dinámicos, priorizamos cubrir la Tarde (T).
+      // - 2 o 3 agentes en festivo, viernes, sábado o domingo -> juntos en Tarde (T).
+      // - 3 agentes cualquier día sin división -> juntos en Tarde (T) (nunca 3 en M).
+      if (ordenados.length === 1 && yaEnM === 0 && yaEnT === 0) {
+        turnoUnico = 'M';
+      } else if (ordenados.length === 1 && yaEnT === 0) {
+        turnoUnico = 'M';
+      } else if (
+        (yaEnM >= 1 && yaEnT === 0 && ordenados.length >= 2) ||
+        festivoHoy ||
+        isWeekend(fecha) ||
+        esFindeVSD ||
+        totalOperativosHoy >= 3
+      ) {
         turnoUnico = 'T';
       }
       for (const c of ordenados) {
@@ -908,15 +1034,20 @@ export function resolverDiaCompleto(
       }
     } else {
       const targetM = Math.ceil(totalOperativosHoy / 2);
-      const plazasM = Math.max(
+      let plazasM = Math.max(
         0,
         Math.min(ordenados.length, targetM - fijosM.length)
       );
+      if (esFindeVSD || (yaEnM >= 1 && yaEnT < 2)) {
+        const minTNecesarios = Math.max(0, 2 - yaEnT);
+        const maxPlazasMGarantizandoT = Math.max(0, ordenados.length - minTNecesarios);
+        plazasM = Math.min(plazasM, maxPlazasMGarantizandoT);
+      }
 
       const patronRef =
         vigenciaRef?.patron_inicio ||
         grupoRef?.patron_inicio ||
-        `${fecha.getFullYear()}-01-01`;
+        '2026-01-01';
       const longCiclo = Math.max(2, ordenados[0].longitudCiclo || 14);
       const diffCiclo = differenceInCalendarDays(fecha, parseISO(patronRef));
       const numCiclo = Math.floor(diffCiclo / longCiclo);
@@ -946,6 +1077,57 @@ export function resolverDiaCompleto(
           detalle: `${c.detalleBase} — División activa (${totalOperativosHoy} operativos → ${turnoAsignado})`,
         };
       });
+    }
+  }
+
+  // Garantía obligatoria de fin de semana (Viernes, Sábado y Domingo):
+  // Siempre debe haber al menos 2 agentes cubriendo el turno de Tarde ('T'),
+  // reforzando de forma equitativa entre los agentes libres por ciclo que menos fines de semana hayan trabajado.
+  if (esFindeVSD && !sinServicioHoy && !omitirRefuerzoFinde) {
+    let agentesEnT = Object.values(resultado).filter((c) => c.valor === 'T').length;
+
+    // Si había un único candidato dinámico que quedó en M por estar solo (1 operativo) y hay refuerzo disponible,
+    // lo pasamos a T para que forme pareja en Tarde junto con el refuerzo.
+    if (agentesEnT === 0 && candidatosDinamicos.length === 1 && libresPorCicloFinde.length >= 1) {
+      const unicoDyn = candidatosDinamicos[0];
+      if (unicoDyn.agente.id && resultado[unicoDyn.agente.id]?.valor === 'M') {
+        resultado[unicoDyn.agente.id] = {
+          valor: 'T',
+          origen: unicoDyn.origenBase,
+          esManual: false,
+          trabajaOrdinario: true,
+          horasOrdinarias: getHorasTurnoEnDia('T', fecha, config),
+          detalle: `${unicoDyn.detalleBase} — Cobertura mínima fin de semana (T)`,
+        };
+        agentesEnT = 1;
+      }
+    }
+
+    const faltanEnT = Math.max(0, 2 - agentesEnT);
+    if (faltanEnT > 0 && libresPorCicloFinde.length > 0) {
+      const ordenEquitativo = [...libresPorCicloFinde].sort((a, b) => {
+        const eqA = equidadFindePrevios?.[a.id || ''] ?? { findTrabajados: 0, diasTrabajados: 0 };
+        const eqB = equidadFindePrevios?.[b.id || ''] ?? { findTrabajados: 0, diasTrabajados: 0 };
+        return (
+          eqA.findTrabajados - eqB.findTrabajados ||
+          eqA.diasTrabajados - eqB.diasTrabajados ||
+          (a.placa || '').localeCompare(b.placa || '', undefined, { numeric: true }) ||
+          (a.nombre || '').localeCompare(b.nombre || '')
+        );
+      });
+
+      const elegidos = ordenEquitativo.slice(0, faltanEnT);
+      for (const agRefuerzo of elegidos) {
+        if (!agRefuerzo.id) continue;
+        resultado[agRefuerzo.id] = {
+          valor: 'T',
+          origen: 'automatico',
+          esManual: false,
+          trabajaOrdinario: true,
+          horasOrdinarias: getHorasTurnoEnDia('T', fecha, config),
+          detalle: 'Cobertura mínima fin de semana (≥2 en Tarde · reparto equitativo)',
+        };
+      }
     }
   }
 
@@ -986,16 +1168,236 @@ export function resolverMesCompleto(
   });
 
   const matriz: Record<string, Record<string, CeldaResuelta>> = {};
+  const findeTrabajados: Record<string, number> = {};
+  const findeDescansados: Record<string, number> = {};
+  const diasTrabajados: Record<string, number> = {};
+
   for (const ag of ctx.agentes) {
-    if (ag.id) matriz[ag.id] = {};
+    if (ag.id) {
+      matriz[ag.id] = {};
+      findeTrabajados[ag.id] = 0;
+      findeDescansados[ag.id] = 0;
+      diasTrabajados[ag.id] = 0;
+    }
   }
 
+  // Pasada 1: Resolver todos los días del mes sin refuerzo de fin de semana
+  // para disponer de la foto completa del mes (días L-J con excedente y balance base de V/S/D).
   for (const dia of dias) {
     const fStr = toFechaISO(dia);
-    const resueltoDia = resolverDiaCompleto(dia, ctx);
+    const dSem = dia.getDay();
+    const esFinde = dSem === 5 || dSem === 6 || dSem === 0;
+    const resueltoDia = resolverDiaCompleto(dia, ctx, undefined, true);
     for (const [agId, celda] of Object.entries(resueltoDia)) {
       if (!matriz[agId]) matriz[agId] = {};
       matriz[agId][fStr] = celda;
+      if (celda.trabajaOrdinario) {
+        diasTrabajados[agId] = (diasTrabajados[agId] || 0) + 1;
+        if (esFinde) findeTrabajados[agId] = (findeTrabajados[agId] || 0) + 1;
+      } else if (esFinde && celda.valor === 'L' && celda.origen === 'automatico') {
+        findeDescansados[agId] = (findeDescansados[agId] || 0) + 1;
+      }
+    }
+  }
+
+  // Helper para buscar el mejor día compensatorio entre Lunes y Jueves (L-J)
+  const buscarDiaCompensatorioLJ = (agId: string, diaFinde: Date): Date | null => {
+    const lunesSemana = startOfWeek(diaFinde, { weekStartsOn: 1 });
+    const jueSemana = addDays(lunesSemana, 3);
+    const lunesSig = addDays(lunesSemana, 7);
+    const jueSig = addDays(lunesSig, 3);
+    const lunesAnt = addDays(lunesSemana, -7);
+    const jueAnt = addDays(lunesAnt, 3);
+
+    const evaluarCandidatos = (inicio: Date, fin: Date): Date | null => {
+      const enRango = dias.filter((d) => d >= inicio && d <= fin);
+      let mejorDia: Date | null = null;
+      let maxOperativos = 0;
+
+      for (const dCand of enRango) {
+        const dStr = toFechaISO(dCand);
+        const celdaAg = matriz[agId]?.[dStr];
+        if (
+          !celdaAg ||
+          !celdaAg.trabajaOrdinario ||
+          celdaAg.esManual ||
+          celdaAg.origen !== 'automatico'
+        ) {
+          continue;
+        }
+        const totalOperativosDia = ctx.agentes.filter((a) => {
+          if (!a.id) return false;
+          const c = matriz[a.id]?.[dStr];
+          return c?.trabajaOrdinario;
+        }).length;
+
+        // Solo compensamos si quedan al menos 2 operativos (o 1 como último recurso) tras darle L
+        if (totalOperativosDia <= 1) continue;
+        if (totalOperativosDia > maxOperativos) {
+          maxOperativos = totalOperativosDia;
+          mejorDia = dCand;
+        }
+      }
+      return mejorDia;
+    };
+
+    return (
+      evaluarCandidatos(lunesSemana, jueSemana) ||
+      evaluarCandidatos(lunesSig, jueSig) ||
+      evaluarCandidatos(lunesAnt, jueAnt)
+    );
+  };
+
+  // Helper para reajustar M/T en un día L-J tras dar una libranza compensatoria
+  const reajustarMTEnDia = (dComp: Date) => {
+    const dStr = toFechaISO(dComp);
+    const minAg = ctx.config?.reglas_turnos?.min_agentes_division_mt ?? 4;
+    const fest = getFestivoEnFecha(dStr, ctx.config);
+    const diaKey = getDiaSemanaKey(dComp);
+    const turnoDef =
+      ctx.config?.reglas_turnos?.turnos_dias_sin_division?.[diaKey] ??
+      ctx.config?.reglas_turnos?.turno_defecto_sin_division ??
+      'M';
+
+    const autoTrabajando = ctx.agentes.filter((a) => {
+      if (!a.id) return false;
+      const c = matriz[a.id]?.[dStr];
+      return c && c.trabajaOrdinario && !c.esManual && c.origen === 'automatico';
+    });
+
+    const yaEnMDia = ctx.agentes.filter(
+      (a) => a.id && matriz[a.id]?.[dStr]?.valor === 'M' && matriz[a.id]?.[dStr]?.origen !== 'automatico'
+    ).length;
+    const yaEnTDia = ctx.agentes.filter(
+      (a) => a.id && matriz[a.id]?.[dStr]?.valor === 'T' && matriz[a.id]?.[dStr]?.origen !== 'automatico'
+    ).length;
+
+    if (autoTrabajando.length === 0) return;
+    if (autoTrabajando.length < minAg) {
+      let t = turnoDef;
+      if (autoTrabajando.length === 1 && yaEnTDia === 0) {
+        t = 'M';
+      } else if ((yaEnMDia >= 1 && yaEnTDia === 0 && autoTrabajando.length >= 2) || fest || autoTrabajando.length >= 3) {
+        t = 'T';
+      }
+      for (const a of autoTrabajando) {
+        const prev = matriz[a.id!][dStr];
+        matriz[a.id!][dStr] = {
+          ...prev,
+          valor: t,
+          horasOrdinarias: getHorasTurnoEnDia(t, dComp, ctx.config),
+        };
+      }
+    }
+  };
+
+  // Pasada 2: Garantía obligatoria de >=2 en Tarde (V/S/D) con libranza compensatoria (L-J)
+  // y reparto equitativo de descansos de fin de semana entre todos los agentes.
+  for (const dia of dias) {
+    const dSem = dia.getDay();
+    const esFindeVSD = dSem === 5 || dSem === 6 || dSem === 0;
+    if (!esFindeVSD) continue;
+
+    const fStr = toFechaISO(dia);
+    if (getDiaSinServicioEnFecha(fStr, ctx.config)) continue;
+
+    let agentesEnT = ctx.agentes.filter(
+      (a) => a.id && matriz[a.id]?.[fStr]?.valor === 'T'
+    ).length;
+
+    if (agentesEnT >= 2) continue;
+
+    // Candidatos que están libres por ciclo ese V/S/D (no manual, no baja/vacaciones, no L-V fijo)
+    const getLibresElegibles = () =>
+      ctx.agentes.filter((a) => {
+        if (!a.id) return false;
+        const c = matriz[a.id]?.[fStr];
+        if (!c || c.esManual || c.valor !== 'L' || c.origen !== 'automatico') return false;
+        if (a.trabaja_sabados_override === false || a.trabaja_domingos_override === false) {
+          return false;
+        }
+        return true;
+      });
+
+    // Si había exactamente 1 dinámico en M (solo por estar 1 operativo) y hay al menos 1 libre elegible, lo pasamos a T
+    if (agentesEnT === 0) {
+      const dynEnM = ctx.agentes.filter(
+        (a) =>
+          a.id &&
+          matriz[a.id]?.[fStr]?.valor === 'M' &&
+          !matriz[a.id]?.[fStr]?.esManual &&
+          matriz[a.id]?.[fStr]?.origen === 'automatico'
+      );
+      if (dynEnM.length === 1 && getLibresElegibles().length >= 1) {
+        const agUnico = dynEnM[0];
+        matriz[agUnico.id!][fStr] = {
+          ...matriz[agUnico.id!][fStr],
+          valor: 'T',
+          horasOrdinarias: getHorasTurnoEnDia('T', dia, ctx.config),
+          detalle: `${matriz[agUnico.id!][fStr].detalle} — Cobertura mínima fin de semana (T)`,
+        };
+        agentesEnT = 1;
+      }
+    }
+
+    while (agentesEnT < 2) {
+      const libres = getLibresElegibles();
+      if (libres.length === 0) break;
+
+      const conCompensacion = libres.map((a) => ({
+        agente: a,
+        diaComp: buscarDiaCompensatorioLJ(a.id!, dia),
+      }));
+
+      // Priorizar agentes que sí tienen un día L-J disponible para compensar la libranza,
+      // y ordenar por equidad de fines de semana (más fines descansados / menos trabajados).
+      conCompensacion.sort((x, y) => {
+        const tieneCompX = x.diaComp ? 0 : 1;
+        const tieneCompY = y.diaComp ? 0 : 1;
+        if (tieneCompX !== tieneCompY) return tieneCompX - tieneCompY;
+
+        const idX = x.agente.id!;
+        const idY = y.agente.id!;
+        return (
+          (findeDescansados[idY] || 0) - (findeDescansados[idX] || 0) ||
+          (findeTrabajados[idX] || 0) - (findeTrabajados[idY] || 0) ||
+          (diasTrabajados[idX] || 0) - (diasTrabajados[idY] || 0) ||
+          (x.agente.placa || '').localeCompare(y.agente.placa || '', undefined, {
+            numeric: true,
+          })
+        );
+      });
+
+      const elegido = conCompensacion[0];
+      const agId = elegido.agente.id!;
+
+      matriz[agId][fStr] = {
+        valor: 'T',
+        origen: 'automatico',
+        esManual: false,
+        trabajaOrdinario: true,
+        horasOrdinarias: getHorasTurnoEnDia('T', dia, ctx.config),
+        detalle: 'Cobertura mínima fin de semana (≥2 en Tarde · reparto equitativo)',
+      };
+      findeTrabajados[agId] = (findeTrabajados[agId] || 0) + 1;
+      findeDescansados[agId] = Math.max(0, (findeDescansados[agId] || 0) - 1);
+      diasTrabajados[agId] = (diasTrabajados[agId] || 0) + 1;
+
+      if (elegido.diaComp) {
+        const compStr = toFechaISO(elegido.diaComp);
+        matriz[agId][compStr] = {
+          valor: 'L',
+          origen: 'automatico',
+          esManual: false,
+          trabajaOrdinario: false,
+          horasOrdinarias: 0,
+          detalle: `Libranza compensatoria por cobertura fin de semana (${format(dia, 'dd/MM')})`,
+        };
+        diasTrabajados[agId] = Math.max(0, (diasTrabajados[agId] || 0) - 1);
+        reajustarMTEnDia(elegido.diaComp);
+      }
+
+      agentesEnT += 1;
     }
   }
 
@@ -1079,14 +1481,25 @@ export function calcularContadoresPeriodo(
     };
   }
 
+  const matricesPorMes = new Map<string, Record<string, Record<string, CeldaResuelta>>>();
+  const getMatrizMes = (dia: Date) => {
+    const ym = `${dia.getFullYear()}-${String(dia.getMonth() + 1).padStart(2, '0')}`;
+    let m = matricesPorMes.get(ym);
+    if (!m) {
+      m = resolverMesCompleto(dia, ctx);
+      matricesPorMes.set(ym, m);
+    }
+    return m;
+  };
+
   for (const dia of dias) {
     const fStr = toFechaISO(dia);
     const festivoHoy = getFestivoEnFecha(fStr, ctx.config);
-    const resuelto = resolverDiaCompleto(dia, ctx);
+    const matrizMes = getMatrizMes(dia);
     for (const ag of ctx.agentes) {
       if (!ag.id) continue;
       const r = resumen[ag.id];
-      const celda = resuelto[ag.id];
+      const celda = matrizMes[ag.id]?.[fStr];
       if (!r || !celda) continue;
 
       if (festivoHoy) {

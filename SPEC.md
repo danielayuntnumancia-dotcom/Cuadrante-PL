@@ -52,8 +52,11 @@ Para cada `(agente, fecha)`, el estado se resuelve en este orden exacto (el prim
      - Se divide el servicio para garantizar patrullas equilibradas (`M` y `T`, mínimo binomio 2+2 cuando hay 4 efectivos).
      - Los efectivos `fijo_lv_manana` (Jefe) ocupan plaza fija en `M`.
      - Los agentes `7x7_grupo` operativos completan las plazas restantes de `M` y `T` (ej. de L-V con Jefe + 3 agentes = 4 efectivos: Jefe + 1 agente en `M` [total 2] y 2 agentes en `T` [total 2]), **rotando equitativamente cada ciclo de 14 días** (y respetando `rotacion_mt_invertida`) para repartir mañanas y tardes entre todos los integrantes del grupo.
-   - **Si total operativos en `D` `< min_agentes_division_mt` (ej. Sábado, Domingo o Festivo sin el apoyo L-V quedando 3 agentes)**:
-     - **No hay división**: nunca pueden quedar **3 agentes juntos en Mañana (`M`)**. Cuando haya **3 agentes** sin división, o en **festivos, sábados y domingos** con `< min_agentes_division_mt` operativos, trabajan juntos en **Tarde (`T`)**. Para 1–2 efectivos en días laborables no festivos se usa `reglas_turnos.turnos_dias_sin_division[diaSemana]`.
+   - **Si total operativos en `D` `< min_agentes_division_mt` (ej. Sábado, Domingo o Festivo sin el apoyo L-V)**:
+     - **1 único efectivo (cualquier día, incluido festivo, sábado o domingo):** su turno será siempre **Mañana (`M`)** *(mínimo 2 efectivos para turno de tarde o noche)*.
+     - **2 o 3 efectivos en festivo, sábado o domingo:** trabajan juntos en **Tarde (`T`)**.
+     - **3 efectivos en laborable (L-V no festivo):** trabajan juntos en **Tarde (`T`)** *(nunca 3 en Mañana)*.
+     - **2 efectivos en laborable (L-V no festivo):** se usa `reglas_turnos.turnos_dias_sin_division[diaSemana]`.
 
 ---
 
@@ -65,6 +68,7 @@ Para cada `(agente, fecha)`, el estado se resuelve en este orden exacto (el prim
   - **Control de Festivos Oficiales:** Listado exacto por agente de los días festivos trabajados (`M`, `T`, `N`) y de los festivos que han coincidido con su libranza semanal (`L`).
   - **Horas Extraordinarias (`servicios_extraordinarios`):** Horas totales y coste (€) desglosado por agente (mensual en Cuadrante y anual en Plantilla y Resumen) según matriz de tarifas (diurna/nocturna 22:00–06:00, laborable vs festivo/fin de semana) listo para Intervención.
 - **Fuente Única en Exportaciones:** El motor `scheduleEngine` alimenta por igual la tabla visual de `Cuadrante`, la exportación **Excel**, **PDF** y **Google Sheets**.
+- **Configuración Multi-Año (`configuracion/anual` y `configuracion/anual_{año}`):** Permite preparar años futuros (ej. 2027: 14 festivos, días sin servicio, vacaciones, horarios y tarifas) de forma independiente sin alterar el año vigente. Tanto el Cuadrante como el Resumen y el Simulador cargan automáticamente la configuración del año correspondiente si existe.
 
 ---
 

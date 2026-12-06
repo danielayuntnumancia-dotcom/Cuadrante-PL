@@ -11,7 +11,9 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { cargarConfiguracionAnio, db } from '../lib/firebase';
+import { useFeedback } from '../components/ui/feedback';
+import EditorCeldas, { CeldaObjetivo } from '../components/cuadrante/EditorCeldas';
 import {
   Agente,
   Grupo,
@@ -20,6 +22,7 @@ import {
   AusenciaJustificada,
   TipoAusencia,
   TurnoImportado,
+  VigenciaCuadrante,
 } from '../types';
 import { parseExcelCuadrante, ImportResult } from '../lib/excelParser';
 import {
@@ -29,8 +32,12 @@ import {
   getDiaSinServicioEnFecha,
   getFestivoEnFecha,
   getRegimenEfectivo,
+  obtenerCatalogoCiclos,
   obtenerEtiquetaRegimen,
+  ordenarAgentesPorGrupoYTIP,
   resolverMesCompleto,
+  getVigenciaActiva,
+  isInversionCicloActivaEnFecha,
   ResumenContadoresAgente,
   toFechaISO,
 } from '../lib/scheduleEngine';
@@ -46,7 +53,17 @@ import {
   parseISO,
   isWeekend,
 } from 'date-fns';
-import { exportToGoogleSheets } from '../lib/google-workspace';
+import {
+  exportarCuadranteGoogleSheets,
+  exportarMesesExcel,
+  exportarMesesPDF,
+  ColumnasResumenExport,
+  MesExportData,
+} from '../lib/cuadranteExports';
+import ModalImportarExcel from '../components/cuadrante/ModalImportarExcel';
+import ModalCambioCiclo from '../components/cuadrante/ModalCambioCiclo';
+import ModalExportar from '../components/cuadrante/ModalExportar';
+import FichaAgenteModal from '../components/plantilla/FichaAgenteModal';
 import { es } from 'date-fns/locale';
 import {
   ChevronLeft,
@@ -59,35 +76,14 @@ import {
   RotateCcw,
   Upload,
   Calendar,
-  Edit3,
-  Trash2,
   Eraser,
+  Repeat,
   X,
 } from 'lucide-react';
-import * as xlsx from 'xlsx';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
-
-interface jsPDFWithAutoTable extends jsPDF {
-  autoTable: (options: any) => void;
-}
 
 const MESES_LISTA = [
   'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
-];
-
-const CODIGOS_RAPIDOS: { codigo: string; label: string; color: string }[] = [
-  { codigo: 'M', label: 'Mañana', color: 'border-sky-500/40 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25' },
-  { codigo: 'T', label: 'Tarde', color: 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25' },
-  { codigo: 'N', label: 'Noche', color: 'border-purple-500/40 bg-purple-500/15 text-purple-300 hover:bg-purple-500/25' },
-  { codigo: 'L', label: 'Libre', color: 'border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700' },
-  { codigo: 'AP', label: 'Asunto Propio', color: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25' },
-  { codigo: 'V', label: 'Vacaciones', color: 'border-teal-500/40 bg-teal-500/15 text-teal-300 hover:bg-teal-500/25' },
-  { codigo: 'IT', label: 'Baja (IT)', color: 'border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25' },
-  { codigo: 'CS', label: 'Comisión (CS)', color: 'border-purple-500/40 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25' },
-  { codigo: 'J', label: 'Juicio (J)', color: 'border-orange-500/40 bg-orange-500/15 text-orange-300 hover:bg-orange-500/25' },
-  { codigo: 'SS', label: 'Sin Servicio', color: 'border-amber-500/30 bg-amber-500/10 text-amber-400 hover:bg-amber-500/20' },
 ];
 
 function estiloCelda(celda: CeldaResuelta | undefined): { bg: string; text: string; textoMostrar: string } {
@@ -140,28 +136,24 @@ export default function Cuadrante() {
   const [isMonthPickerOpen, setIsMonthPickerOpen] = useState(false);
   const [pickerYear, setPickerYear] = useState(currentDate.getFullYear());
 
-  // Modal de Control Total de Celda
-  const [selectedCell, setSelectedCell] = useState<{ agente: Agente; fecha: Date } | null>(null);
-  const [activeTab, setActiveTab] = useState<'manual' | 'ausencia' | 'extra'>('manual');
+  const { toast, confirm } = useFeedback();
 
-  // Form Turno Manual
-  const [nuevoTurnoManual, setNuevoTurnoManual] = useState('');
-  const [fechaFinManual, setFechaFinManual] = useState('');
-  const [guardandoManual, setGuardandoManual] = useState(false);
-
-  // Form Horas Extra
-  const [horaInicio, setHoraInicio] = useState('');
-  const [horaFin, setHoraFin] = useState('');
-  const [motivo, setMotivo] = useState('');
-
-  // Form Ausencia
-  const [fechaInicioAusencia, setFechaInicioAusencia] = useState('');
-  const [fechaFinAusencia, setFechaFinAusencia] = useState('');
-  const [tipoAusencia, setTipoAusencia] = useState<TipoAusencia>('AP');
+  // Editor unificado de casillas y multi-selección
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorCells, setEditorCells] = useState<CeldaObjetivo[]>([]);
+  const [fichaAgente, setFichaAgente] = useState<Agente | null>(null);
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<'excel' | 'pdf'>('excel');
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [selectionAnchor, setSelectionAnchor] = useState<{ agIdx: number; diaIdx: number } | null>(null);
+  const [dragMoved, setDragMoved] = useState(false);
+  const [isDraggingSelect, setIsDraggingSelect] = useState(false);
 
   // Modal Cambio de Ciclo
   const [isCambioCicloModalOpen, setIsCambioCicloModalOpen] = useState(false);
   const [selectedGrupoCicloId, setSelectedGrupoCicloId] = useState('');
+  const [selectedCicloId, setSelectedCicloId] = useState('7x7_grupo');
+  const [alcanceCiclo, setAlcanceCiclo] = useState<'anual' | 'permanente'>('anual');
   const [fechaCambioCiclo, setFechaCambioCiclo] = useState('');
   const [cambioCicloActivo, setCambioCicloActivo] = useState(true);
   const [guardandoCiclo, setGuardandoCiclo] = useState(false);
@@ -169,11 +161,11 @@ export default function Cuadrante() {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [agentesSnap, gruposSnap, configSnap, ausenciasSnap, extrasSnap, turnosSnap] =
+      const [agentesSnap, gruposSnap, cfgAnio, ausenciasSnap, extrasSnap, turnosSnap] =
         await Promise.all([
           getDocs(collection(db, 'agentes')),
           getDocs(collection(db, 'grupos')),
-          getDoc(doc(db, 'configuracion', 'anual')),
+          cargarConfiguracionAnio(currentDate.getFullYear()),
           getDocs(collection(db, 'ausencias_justificadas')),
           getDocs(collection(db, 'servicios_extraordinarios')),
           getDocs(collection(db, 'turnos_importados')),
@@ -181,7 +173,7 @@ export default function Cuadrante() {
 
       setAgentes(agentesSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Agente)));
       setGrupos(gruposSnap.docs.map((d) => ({ ...d.data(), id: d.id } as Grupo)));
-      if (configSnap.exists()) setConfig(configSnap.data() as ConfiguracionAnual);
+      if (cfgAnio) setConfig(cfgAnio);
       setAusencias(ausenciasSnap.docs.map((d) => ({ ...d.data(), id: d.id } as AusenciaJustificada)));
       setExtras(extrasSnap.docs.map((d) => ({ ...d.data(), id: d.id } as ServicioExtraordinario)));
       setTurnosImportados(turnosSnap.docs.map((d) => ({ ...d.data(), id: d.id } as TurnoImportado)));
@@ -191,6 +183,13 @@ export default function Cuadrante() {
       setLoading(false);
     }
   };
+
+  const anioActualCuadrante = currentDate.getFullYear();
+  useEffect(() => {
+    cargarConfiguracionAnio(anioActualCuadrante).then((cfg) => {
+      if (cfg) setConfig(cfg);
+    });
+  }, [anioActualCuadrante]);
 
   const recargarEventos = async () => {
     try {
@@ -211,26 +210,11 @@ export default function Cuadrante() {
     loadData();
   }, []);
 
-  // Ordenar agentes: primero régimen fijo L-V (Jefatura), luego por nombre de Grupo y número de Placa
-  const agentesOrdenados = useMemo(() => {
-    const mapaGrupo = new Map<string, string>(
-      grupos.map((g): [string, string] => [g.id || '', g.nombre || ''])
-    );
-    return [...agentes].sort((a, b) => {
-      const regA = getRegimenEfectivo(a) !== '7x7_grupo' ? 0 : 1;
-      const regB = getRegimenEfectivo(b) !== '7x7_grupo' ? 0 : 1;
-      if (regA !== regB) return regA - regB;
-
-      const gA = mapaGrupo.get(a.id_grupo) || 'ZZZ';
-      const gB = mapaGrupo.get(b.id_grupo) || 'ZZZ';
-      if (gA !== gB) return gA.localeCompare(gB);
-
-      return (
-        (a.placa || '').localeCompare(b.placa || '', undefined, { numeric: true }) ||
-        (a.nombre || '').localeCompare(b.nombre || '')
-      );
-    });
-  }, [agentes, grupos]);
+  // Ordenar agentes agrupados por grupo de trabajo y número TIP
+  const agentesOrdenados = useMemo(
+    () => ordenarAgentesPorGrupoYTIP(agentes, grupos),
+    [agentes, grupos]
+  );
 
   const daysInMonth = useMemo(
     () =>
@@ -286,51 +270,116 @@ export default function Cuadrante() {
   const getExtrasEnDia = (agenteId: string, fecha: Date) =>
     extras.filter((e) => e.id_agente === agenteId && isSameDay(parseISO(e.fecha_inicio), fecha));
 
+  const todayISO = toFechaISO(new Date());
+  const keyOf = (agenteId: string, dia: Date) => `${agenteId}__${toFechaISO(dia)}`;
+
   const abrirModalCelda = (agente: Agente, fecha: Date) => {
-    const fStr = toFechaISO(fecha);
-    const celda = agente.id ? matrizMes[agente.id]?.[fStr] : undefined;
-    setSelectedCell({ agente, fecha });
-    setActiveTab('manual');
-    setNuevoTurnoManual(celda?.esManual ? celda.valor : '');
-    setFechaFinManual(fStr);
-    setFechaInicioAusencia(fStr);
-    setFechaFinAusencia(fStr);
-    setHoraInicio('');
-    setHoraFin('');
-    setMotivo('');
+    setEditorCells([{ agente, fecha }]);
+    setEditorOpen(true);
   };
 
-  // Aplicar o limpiar turno manual en un día o rango de días
-  const aplicarTurnoManualRango = async (valorRaw: string) => {
-    if (!selectedCell?.agente.id) return;
-    setGuardandoManual(true);
+  const abrirModalSeleccionMultiple = () => {
+    const targets: CeldaObjetivo[] = [];
+    for (const ag of agentesOrdenados) {
+      if (!ag.id) continue;
+      for (const dia of daysInMonth) {
+        if (selectedKeys.has(keyOf(ag.id, dia))) {
+          targets.push({ agente: ag, fecha: dia });
+        }
+      }
+    }
+    if (targets.length === 0) return;
+    setEditorCells(targets);
+    setEditorOpen(true);
+  };
+
+  const seleccionarRectangulo = (
+    anchor: { agIdx: number; diaIdx: number },
+    end: { agIdx: number; diaIdx: number }
+  ) => {
+    const minAg = Math.min(anchor.agIdx, end.agIdx);
+    const maxAg = Math.max(anchor.agIdx, end.agIdx);
+    const minDia = Math.min(anchor.diaIdx, end.diaIdx);
+    const maxDia = Math.max(anchor.diaIdx, end.diaIdx);
+    const next = new Set<string>();
+    for (let r = minAg; r <= maxAg; r++) {
+      const ag = agentesOrdenados[r];
+      if (!ag?.id) continue;
+      for (let c = minDia; c <= maxDia; c++) {
+        const dia = daysInMonth[c];
+        if (dia) next.add(keyOf(ag.id, dia));
+      }
+    }
+    setSelectedKeys(next);
+  };
+
+  useEffect(() => {
+    if (!isDraggingSelect) return;
+    const onUp = () => setIsDraggingSelect(false);
+    window.addEventListener('mouseup', onUp);
+    return () => window.removeEventListener('mouseup', onUp);
+  }, [isDraggingSelect]);
+
+  // Aplicar o limpiar turno manual sobre un conjunto de casillas (o rango desde 1 celda) con Undo
+  const aplicarCodigoACeldas = async (
+    cellsTarget: CeldaObjetivo[],
+    valorRaw: string,
+    fechaFinRango?: string
+  ) => {
+    if (cellsTarget.length === 0) return;
     try {
       const valor = valorRaw.trim().toUpperCase();
-      const inicio = parseISO(toFechaISO(selectedCell.fecha));
-      const fin = fechaFinManual ? parseISO(fechaFinManual) : inicio;
-      const diasRango = eachDayOfInterval({
-        start: inicio,
-        end: fin < inicio ? inicio : fin,
-      });
+      const pares: { agenteId: string; fecha: Date }[] = [];
 
-      // Agrupar días por YYYY-MM para actualizar o crear docs por mes
-      const porMes = new Map<string, string[]>();
-      for (const d of diasRango) {
-        const ym = format(d, 'yyyy-MM');
-        const dd = format(d, 'dd');
-        if (!porMes.has(ym)) porMes.set(ym, []);
-        porMes.get(ym)!.push(dd);
+      if (cellsTarget.length === 1 && fechaFinRango && cellsTarget[0].agente.id) {
+        const inicio = parseISO(toFechaISO(cellsTarget[0].fecha));
+        const fin = parseISO(fechaFinRango);
+        const diasRango = eachDayOfInterval({
+          start: inicio,
+          end: fin < inicio ? inicio : fin,
+        });
+        for (const d of diasRango) {
+          pares.push({ agenteId: cellsTarget[0].agente.id, fecha: d });
+        }
+      } else {
+        for (const c of cellsTarget) {
+          if (c.agente.id) pares.push({ agenteId: c.agente.id, fecha: c.fecha });
+        }
       }
 
+      if (pares.length === 0) return;
+
+      // Agrupar por (agenteId, YYYY-MM) -> Set de 'DD'
+      const porDoc = new Map<string, { agenteId: string; ym: string; dias: string[] }>();
+      for (const p of pares) {
+        const ym = format(p.fecha, 'yyyy-MM');
+        const dd = format(p.fecha, 'dd');
+        const k = `${p.agenteId}__${ym}`;
+        if (!porDoc.has(k)) porDoc.set(k, { agenteId: p.agenteId, ym, dias: [] });
+        porDoc.get(k)!.dias.push(dd);
+      }
+
+      // Capturar snapshot previo para Undo
+      const undoSnapshots: {
+        agenteId: string;
+        ym: string;
+        prevTurnos: Record<string, string> | null;
+      }[] = [];
+
       const batch = writeBatch(db);
-      for (const [ym, diasLista] of porMes.entries()) {
+      for (const { agenteId, ym, dias } of porDoc.values()) {
         const docExistente = turnosImportados.find(
-          (t) => t.id_agente === selectedCell.agente.id && t.mes_anio === ym
+          (t) => t.id_agente === agenteId && t.mes_anio === ym
         );
+        undoSnapshots.push({
+          agenteId,
+          ym,
+          prevTurnos: docExistente ? { ...(docExistente.turnos || {}) } : null,
+        });
 
         if (docExistente?.id) {
           const nuevosTurnos = { ...(docExistente.turnos || {}) };
-          for (const dd of diasLista) {
+          for (const dd of dias) {
             if (valor === '') delete nuevosTurnos[dd];
             else nuevosTurnos[dd] = valor;
           }
@@ -343,9 +392,9 @@ export default function Cuadrante() {
           }
         } else if (valor !== '') {
           const mapaNuevo: Record<string, string> = {};
-          for (const dd of diasLista) mapaNuevo[dd] = valor;
+          for (const dd of dias) mapaNuevo[dd] = valor;
           batch.set(doc(collection(db, 'turnos_importados')), {
-            id_agente: selectedCell.agente.id,
+            id_agente: agenteId,
             mes_anio: ym,
             turnos: mapaNuevo,
           });
@@ -354,100 +403,274 @@ export default function Cuadrante() {
 
       await batch.commit();
       await recargarEventos();
-      setSelectedCell(null);
+      setEditorOpen(false);
+      setSelectedKeys(new Set());
+
+      const msg =
+        valor === ''
+          ? `${pares.length} casilla${pares.length > 1 ? 's restauradas' : ' restaurada'} a automático.`
+          : `Código "${valor}" aplicado a ${pares.length} casilla${pares.length > 1 ? 's' : ''}.`;
+
+      toast.success(msg, {
+        label: 'Deshacer',
+        onUndo: async () => {
+          const undoBatch = writeBatch(db);
+          const qSnap = await getDocs(collection(db, 'turnos_importados'));
+          const actuales = qSnap.docs.map((d) => ({ id: d.id, ...(d.data() as TurnoImportado) }));
+
+          for (const snap of undoSnapshots) {
+            const actual = actuales.find(
+              (t) => t.id_agente === snap.agenteId && t.mes_anio === snap.ym
+            );
+            if (snap.prevTurnos === null || Object.keys(snap.prevTurnos).length === 0) {
+              if (actual?.id) undoBatch.delete(doc(db, 'turnos_importados', actual.id));
+            } else if (actual?.id) {
+              undoBatch.update(doc(db, 'turnos_importados', actual.id), {
+                turnos: snap.prevTurnos,
+              });
+            } else {
+              undoBatch.set(doc(collection(db, 'turnos_importados')), {
+                id_agente: snap.agenteId,
+                mes_anio: snap.ym,
+                turnos: snap.prevTurnos,
+              });
+            }
+          }
+          await undoBatch.commit();
+          await recargarEventos();
+        },
+      });
     } catch (error) {
       console.error('Error guardando edición manual:', error);
-      alert('Error actualizando el turno manual.');
-    } finally {
-      setGuardandoManual(false);
+      toast.error('Error actualizando el turno manual.');
     }
   };
+
+  const aplicarTurnoSeleccionMultiple = async (codigo: string) => {
+    const targets: CeldaObjetivo[] = [];
+    for (const ag of agentesOrdenados) {
+      if (!ag.id) continue;
+      for (const dia of daysInMonth) {
+        if (selectedKeys.has(keyOf(ag.id, dia))) {
+          targets.push({ agente: ag, fecha: dia });
+        }
+      }
+    }
+    await aplicarCodigoACeldas(targets, codigo);
+  };
+
+  // Atajos de teclado cuando hay casillas seleccionadas (M, T, N, L, V, Supr/Backspace, Esc)
+  useEffect(() => {
+    if (selectedKeys.size === 0 || editorOpen || isCambioCicloModalOpen || isImportModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const k = e.key.toUpperCase();
+      if (['M', 'T', 'N', 'L', 'V'].includes(k)) {
+        e.preventDefault();
+        aplicarTurnoSeleccionMultiple(k);
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        aplicarTurnoSeleccionMultiple('');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setSelectedKeys(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const handleLimpiarManualesMes = async () => {
     const mesAnio = format(currentDate, 'yyyy-MM');
     const docsMes = turnosImportados.filter((t) => t.mes_anio === mesAnio && t.id);
     if (docsMes.length === 0) {
-      alert('No hay cambios manuales ni importaciones activas en este mes.');
+      toast.info('No hay cambios manuales ni importaciones activas en este mes.');
       return;
     }
-    if (
-      !confirm(
-        `¿Restaurar todo el mes de ${format(currentDate, 'MMMM yyyy', { locale: es })} al cálculo automático? Se eliminarán los turnos manuales/importados de este mes.`
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: `Restaurar ${format(currentDate, 'MMMM yyyy', { locale: es })} a automático`,
+      description: `Se eliminarán ${docsMes.length} registro(s) manuales/importados de este mes. Podrás deshacerlo justo después si lo necesitas.`,
+      confirmLabel: 'Restaurar mes',
+      variant: 'danger',
+    });
+    if (!ok) return;
+
+    const snapshots = docsMes.map((d) => ({
+      id_agente: d.id_agente,
+      mes_anio: d.mes_anio,
+      turnos: { ...(d.turnos || {}) },
+    }));
+
     try {
       const batch = writeBatch(db);
       docsMes.forEach((d) => batch.delete(doc(db, 'turnos_importados', d.id!)));
       await batch.commit();
       await recargarEventos();
+      toast.success('Turnos manuales del mes restaurados a automático.', {
+        label: 'Deshacer',
+        onUndo: async () => {
+          const restoreBatch = writeBatch(db);
+          snapshots.forEach((s) => {
+            restoreBatch.set(doc(collection(db, 'turnos_importados')), s);
+          });
+          await restoreBatch.commit();
+          await recargarEventos();
+        },
+      });
     } catch (err) {
       console.error(err);
-      alert('Error al limpiar los cambios manuales del mes.');
+      toast.error('Error al limpiar los cambios manuales del mes.');
     }
   };
 
-  const handleGuardarExtra = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCell?.agente.id || !horaInicio || !horaFin || !motivo) return;
+  const handleGuardarExtra = async (payload: {
+    id?: string;
+    horaInicio: string;
+    horaFin: string;
+    motivo: string;
+  }) => {
+    const refCell = editorCells[0];
+    if (!refCell?.agente.id) return;
+    try {
+      const [hI, mI] = payload.horaInicio.split(':').map(Number);
+      const [hF, mF] = payload.horaFin.split(':').map(Number);
 
-    const [hI, mI] = horaInicio.split(':').map(Number);
-    const [hF, mF] = horaFin.split(':').map(Number);
+      const refDate = payload.id
+        ? parseISO(extras.find((x) => x.id === payload.id)?.fecha_inicio || toFechaISO(refCell.fecha))
+        : refCell.fecha;
 
-    const fechaInicioDate = new Date(selectedCell.fecha);
-    fechaInicioDate.setHours(hI, mI, 0, 0);
+      const fechaInicioDate = new Date(refDate);
+      fechaInicioDate.setHours(hI, mI, 0, 0);
 
-    const fechaFinDate = new Date(selectedCell.fecha);
-    fechaFinDate.setHours(hF, mF, 0, 0);
-    if (fechaFinDate <= fechaInicioDate) {
-      fechaFinDate.setDate(fechaFinDate.getDate() + 1);
+      const fechaFinDate = new Date(refDate);
+      fechaFinDate.setHours(hF, mF, 0, 0);
+      if (fechaFinDate <= fechaInicioDate) {
+        fechaFinDate.setDate(fechaFinDate.getDate() + 1);
+      }
+
+      const horasTotales = (fechaFinDate.getTime() - fechaInicioDate.getTime()) / 3600000;
+      const coste = calcularCosteExtra(refCell.agente, fechaInicioDate, fechaFinDate, config);
+
+      const data = {
+        id_agente: refCell.agente.id,
+        fecha_inicio: fechaInicioDate.toISOString(),
+        fecha_fin: fechaFinDate.toISOString(),
+        horas_totales: horasTotales,
+        motivo: payload.motivo,
+        coste_calculado: coste,
+      };
+
+      if (payload.id) {
+        await updateDoc(doc(db, 'servicios_extraordinarios', payload.id), data);
+        toast.success(`Extra actualizado (${horasTotales.toFixed(1)}h · €${coste.toFixed(2)}).`);
+      } else {
+        await addDoc(collection(db, 'servicios_extraordinarios'), data);
+        toast.success(`Extra añadido (${horasTotales.toFixed(1)}h · €${coste.toFixed(2)}).`);
+      }
+      await recargarEventos();
+    } catch (err) {
+      console.error(err);
+      toast.error('No se pudo guardar el servicio extraordinario.');
     }
-
-    const horasTotales = (fechaFinDate.getTime() - fechaInicioDate.getTime()) / 3600000;
-    const coste = calcularCosteExtra(selectedCell.agente, fechaInicioDate, fechaFinDate, config);
-
-    await addDoc(collection(db, 'servicios_extraordinarios'), {
-      id_agente: selectedCell.agente.id,
-      fecha_inicio: fechaInicioDate.toISOString(),
-      fecha_fin: fechaFinDate.toISOString(),
-      horas_totales: horasTotales,
-      motivo: motivo.trim(),
-      coste_calculado: coste,
-    });
-
-    setHoraInicio('');
-    setHoraFin('');
-    setMotivo('');
-    await recargarEventos();
   };
 
   const handleEliminarExtra = async (extraId: string) => {
-    if (!confirm('¿Eliminar este registro de horas extraordinarias?')) return;
-    await deleteDoc(doc(db, 'servicios_extraordinarios', extraId));
-    await recargarEventos();
+    const target = extras.find((e) => e.id === extraId);
+    const ok = await confirm({
+      title: 'Eliminar horas extraordinarias',
+      description: target
+        ? `¿Eliminar el servicio "${target.motivo}" (${target.horas_totales.toFixed(1)}h · €${target.coste_calculado.toFixed(2)})?`
+        : '¿Eliminar este registro de horas extraordinarias?',
+      confirmLabel: 'Eliminar',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await deleteDoc(doc(db, 'servicios_extraordinarios', extraId));
+      await recargarEventos();
+      if (target) {
+        const { id: _ignored, ...rest } = target;
+        toast.success('Servicio extraordinario eliminado.', {
+          label: 'Deshacer',
+          onUndo: async () => {
+            await addDoc(collection(db, 'servicios_extraordinarios'), rest);
+            await recargarEventos();
+          },
+        });
+      } else {
+        toast.success('Servicio extraordinario eliminado.');
+      }
+    } catch (err) {
+      console.error(err);
+      toast.error('Error al eliminar el servicio extraordinario.');
+    }
   };
 
-  const handleGuardarAusencia = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedCell?.agente.id || !fechaInicioAusencia || !fechaFinAusencia) return;
-
-    await addDoc(collection(db, 'ausencias_justificadas'), {
-      id_agente: selectedCell.agente.id,
-      fecha_inicio: fechaInicioAusencia,
-      fecha_fin: fechaFinAusencia < fechaInicioAusencia ? fechaInicioAusencia : fechaFinAusencia,
-      tipo: tipoAusencia,
-      computa_horas: true,
-    });
-
-    await recargarEventos();
-    setSelectedCell(null);
+  const handleGuardarAusencia = async (payload: {
+    id?: string;
+    tipo: TipoAusencia;
+    fecha_inicio: string;
+    fecha_fin: string;
+  }) => {
+    const refCell = editorCells[0];
+    if (!refCell?.agente.id) return;
+    try {
+      const fFin = payload.fecha_fin < payload.fecha_inicio ? payload.fecha_inicio : payload.fecha_fin;
+      const data = {
+        id_agente: refCell.agente.id,
+        fecha_inicio: payload.fecha_inicio,
+        fecha_fin: fFin,
+        tipo: payload.tipo,
+        computa_horas: true,
+      };
+      if (payload.id) {
+        await updateDoc(doc(db, 'ausencias_justificadas', payload.id), data);
+        toast.success(`Ausencia (${payload.tipo}) actualizada.`);
+      } else {
+        await addDoc(collection(db, 'ausencias_justificadas'), data);
+        toast.success(`Ausencia (${payload.tipo}) registrada.`);
+        setEditorOpen(false);
+      }
+      await recargarEventos();
+    } catch (err) {
+      console.error(err);
+      toast.error('No se pudo guardar la ausencia.');
+    }
   };
 
   const handleEliminarAusencia = async (ausenciaId: string) => {
-    if (!confirm('¿Eliminar esta ausencia registrada?')) return;
-    await deleteDoc(doc(db, 'ausencias_justificadas', ausenciaId));
-    await recargarEventos();
+    const target = ausencias.find((a) => a.id === ausenciaId);
+    const ok = await confirm({
+      title: 'Eliminar ausencia',
+      description: target
+        ? `¿Eliminar la ausencia ${target.tipo} (${target.fecha_inicio} → ${target.fecha_fin})?`
+        : '¿Eliminar esta ausencia registrada?',
+      confirmLabel: 'Eliminar',
+      variant: 'danger',
+    });
+    if (!ok) return;
+    try {
+      await deleteDoc(doc(db, 'ausencias_justificadas', ausenciaId));
+      await recargarEventos();
+      if (target) {
+        const { id: _ignored, ...rest } = target;
+        toast.success('Ausencia eliminada.', {
+          label: 'Deshacer',
+          onUndo: async () => {
+            await addDoc(collection(db, 'ausencias_justificadas'), rest);
+            await recargarEventos();
+          },
+        });
+      } else {
+        toast.success('Ausencia eliminada.');
+      }
+    } catch (err) {
+      console.error(err);
+      toast.error('Error al eliminar la ausencia.');
+    }
   };
 
   const handleRotarMT = async () => {
@@ -463,90 +686,86 @@ export default function Cuadrante() {
         )
       );
       await loadData();
+      toast.success('Rotación Mañana/Tarde invertida en los grupos.');
     } catch (err) {
       console.error('Error al rotar M/T:', err);
-      alert('Error al rotar turnos M/T');
+      toast.error('Error al rotar turnos M/T');
     }
   };
 
   // Exportaciones 100% conectadas al motor centralizado
-  const obtenerValorExportacion = (agenteId: string | undefined, dia: Date): string => {
-    if (!agenteId) return 'L';
-    const fStr = toFechaISO(dia);
-    const celda = matrizMes[agenteId]?.[fStr];
-    if (!celda) return 'L';
-    return celda.valor;
-  };
-
   const exportPDF = () => {
-    const docPdf = new jsPDF('landscape') as jsPDFWithAutoTable;
-    docPdf.text(
-      `Cuadrante Policial - ${format(currentDate, 'MMMM yyyy', { locale: es }).toUpperCase()}`,
-      14,
-      15
-    );
-
-    const headers = ['TIP', 'Agente', ...daysInMonth.map((d) => format(d, 'd'))];
-    const data = agentesOrdenados.map((agente) => [
-      agente.placa,
-      agente.nombre,
-      ...daysInMonth.map((dia) => obtenerValorExportacion(agente.id, dia)),
-    ]);
-
-    docPdf.autoTable({
-      head: [headers],
-      body: data,
-      startY: 20,
-      styles: { fontSize: 7.5, cellPadding: 1 },
-      columnStyles: { 0: { cellWidth: 14 }, 1: { cellWidth: 34 } },
-    });
-
-    docPdf.save(`cuadrante_${format(currentDate, 'yyyy_MM')}.pdf`);
+    setExportFormat('pdf');
+    setExportModalOpen(true);
   };
 
   const exportExcel = () => {
-    const mesAnio = format(currentDate, 'MMMM - yyyy', { locale: es }).toUpperCase();
-    const row1 = [mesAnio];
-    const row2 = ['TIP', 'AGENTE', ...daysInMonth.map((d) => format(d, 'd'))];
-    const row3 = [
-      '',
-      '',
-      ...daysInMonth.map((d) => format(d, 'E', { locale: es }).charAt(0).toUpperCase()),
-    ];
+    setExportFormat('excel');
+    setExportModalOpen(true);
+  };
 
-    const wsData: any[][] = [row1, row2, row3];
-
-    agentesOrdenados.forEach((agente) => {
-      const row = [
-        agente.placa,
-        agente.nombre,
-        ...daysInMonth.map((dia) => obtenerValorExportacion(agente.id, dia)),
-      ];
-      wsData.push(row);
+  const handleConfirmarExportacion = ({
+    formato,
+    mesesSeleccionados,
+    columnasResumen,
+  }: {
+    formato: 'excel' | 'pdf';
+    mesesSeleccionados: number[];
+    columnasResumen: ColumnasResumenExport;
+  }) => {
+    const anio = currentDate.getFullYear();
+    const ctx = {
+      agentes,
+      grupos,
+      config,
+      ausencias,
+      extras,
+      turnosImportados,
+    };
+    const mesesData: MesExportData[] = mesesSeleccionados.map((mIdx) => {
+      const fMes = new Date(anio, mIdx, 1);
+      const dias = eachDayOfInterval({
+        start: startOfMonth(fMes),
+        end: endOfMonth(fMes),
+      });
+      const esActual = mIdx === currentDate.getMonth();
+      const matriz = esActual ? matrizMes : resolverMesCompleto(fMes, ctx);
+      const cMes = esActual
+        ? contadoresMes
+        : calcularContadoresPeriodo(startOfMonth(fMes), endOfMonth(fMes), ctx);
+      return {
+        fechaMes: fMes,
+        daysInMonth: dias,
+        matrizMes: matriz,
+        contadoresMes: cMes,
+        contadoresAnio,
+      };
     });
 
-    const ws = xlsx.utils.aoa_to_sheet(wsData);
-    const wb = xlsx.utils.book_new();
-    xlsx.utils.book_append_sheet(wb, ws, 'Cuadrante');
-    xlsx.writeFile(wb, `plantilla_${format(currentDate, 'yyyy_MM')}.xlsx`);
+    if (formato === 'excel') {
+      exportarMesesExcel(mesesData, agentesOrdenados, { config, columnasResumen });
+    } else {
+      exportarMesesPDF(mesesData, agentesOrdenados, { config, columnasResumen });
+    }
+    toast.success(
+      `Exportación ${formato.toUpperCase()} generada (${mesesData.length} ${
+        mesesData.length === 1 ? 'mes' : 'meses'
+      }).`
+    );
   };
 
   const handleExportSheets = async () => {
     try {
-      const data = [
-        ['TIP', 'Agente', ...daysInMonth.map((d) => format(d, 'dd/MM'))],
-        ...agentesOrdenados.map((agente) => [
-          agente.placa,
-          agente.nombre,
-          ...daysInMonth.map((dia) => obtenerValorExportacion(agente.id, dia)),
-        ]),
-      ];
-      const tituloLimpio = `Cuadrante ${format(currentDate, 'MMMM yyyy', { locale: es })}`;
-      const url = await exportToGoogleSheets(data, tituloLimpio);
+      const url = await exportarCuadranteGoogleSheets(
+        currentDate,
+        daysInMonth,
+        agentesOrdenados,
+        matrizMes
+      );
       window.open(url, '_blank');
     } catch (e) {
       console.error(e);
-      alert('Error exportando a Google Sheets');
+      toast.error('Error exportando a Google Sheets');
     }
   };
 
@@ -558,7 +777,7 @@ export default function Cuadrante() {
         const result = await parseExcelCuadrante(file, agentes);
         setImportResult(result);
       } catch (err: any) {
-        alert(err.message || 'Error procesando el archivo.');
+        toast.error(err.message || 'Error procesando el archivo.');
         setImportResult(null);
       } finally {
         setImportando(false);
@@ -599,18 +818,39 @@ export default function Cuadrante() {
       setIsImportModalOpen(false);
       setImportResult(null);
       await recargarEventos();
+      toast.success('Cuadrante importado desde Excel correctamente.');
     } catch (err) {
       console.error(err);
-      alert('Error guardando la importación en base de datos.');
+      toast.error('Error guardando la importación en base de datos.');
     } finally {
       setImportando(false);
     }
   };
 
+  const catalogoCiclos = useMemo(() => obtenerCatalogoCiclos(config), [config]);
+
+  const cicloActivoResumen = useMemo(() => {
+    if (grupos.length === 0) return '7x7 Policial';
+    const fechaRef = toFechaISO(currentDate);
+    const ids = grupos.map((g) => {
+      const vig = getVigenciaActiva(g, fechaRef);
+      return vig?.id_ciclo || g.id_ciclo || '7x7_grupo';
+    });
+    const unicos = Array.from(new Set<string>(ids));
+    if (unicos.length === 1) {
+      return catalogoCiclos.find((c) => c.id === unicos[0])?.nombre || unicos[0];
+    }
+    return 'Mixto por grupos';
+  }, [grupos, currentDate, catalogoCiclos]);
+
   const handleOpenCambioCiclo = () => {
+    const fechaRef = toFechaISO(currentDate);
     if (grupos.length > 0) {
       const g = grupos[0];
-      setSelectedGrupoCicloId(g.id || '');
+      const vig = getVigenciaActiva(g, fechaRef);
+      setSelectedGrupoCicloId(grupos.length > 1 ? 'ALL' : g.id || '');
+      setSelectedCicloId(vig?.id_ciclo || g.id_ciclo || '7x7_grupo');
+      setAlcanceCiclo('anual');
       setFechaCambioCiclo(g.fecha_cambio_ciclo || `${format(currentDate, 'yyyy')}-08-01`);
       setCambioCicloActivo(g.cambio_ciclo_activo !== undefined ? g.cambio_ciclo_activo : true);
     }
@@ -619,9 +859,12 @@ export default function Cuadrante() {
 
   const handleSelectGrupoCiclo = (grupoId: string) => {
     setSelectedGrupoCicloId(grupoId);
+    const fechaRef = toFechaISO(currentDate);
     if (grupoId !== 'ALL') {
       const g = grupos.find((x) => x.id === grupoId);
       if (g) {
+        const vig = getVigenciaActiva(g, fechaRef);
+        setSelectedCicloId(vig?.id_ciclo || g.id_ciclo || '7x7_grupo');
         setFechaCambioCiclo(g.fecha_cambio_ciclo || `${format(currentDate, 'yyyy')}-08-01`);
         setCambioCicloActivo(g.cambio_ciclo_activo !== undefined ? g.cambio_ciclo_activo : true);
       }
@@ -632,29 +875,83 @@ export default function Cuadrante() {
     e.preventDefault();
     if (!selectedGrupoCicloId) return;
     setGuardandoCiclo(true);
+
+    const targets =
+      selectedGrupoCicloId === 'ALL'
+        ? grupos.filter((g) => !!g.id)
+        : grupos.filter((g) => g.id === selectedGrupoCicloId);
+
+    const undoSnapshots = targets.map((g) => ({
+      id: g.id!,
+      id_ciclo: g.id_ciclo ?? null,
+      vigencias: JSON.parse(JSON.stringify(g.vigencias || [])),
+      fecha_cambio_ciclo: g.fecha_cambio_ciclo || '',
+      cambio_ciclo_activo: g.cambio_ciclo_activo ?? true,
+    }));
+
+    const anioStr = format(currentDate, 'yyyy');
+    const fechaDesdeAnual = `${anioStr}-01-01`;
+    const fechaFinMesAnterior = toFechaISO(addDays(parseISO(fechaDesdeAnual), -1));
+    const cicloNombre =
+      catalogoCiclos.find((c) => c.id === selectedCicloId)?.nombre || selectedCicloId;
+
     try {
-      if (selectedGrupoCicloId === 'ALL') {
-        await Promise.all(
-          grupos.map((g) =>
-            g.id
-              ? updateDoc(doc(db, 'grupos', g.id), {
-                fecha_cambio_ciclo: fechaCambioCiclo,
-                cambio_ciclo_activo: cambioCicloActivo,
-              })
-              : Promise.resolve()
-          )
-        );
-      } else {
-        await updateDoc(doc(db, 'grupos', selectedGrupoCicloId), {
-          fecha_cambio_ciclo: fechaCambioCiclo,
-          cambio_ciclo_activo: cambioCicloActivo,
-        });
-      }
+      await Promise.all(
+        targets.map((g) => {
+          const basePatch: Record<string, any> = {
+            fecha_cambio_ciclo: fechaCambioCiclo,
+            cambio_ciclo_activo: cambioCicloActivo,
+          };
+          if (alcanceCiclo === 'permanente') {
+            basePatch.id_ciclo = selectedCicloId;
+          } else {
+            const vigenciasSinAnio = (g.vigencias || []).filter(
+              (v) => v.fecha_desde !== fechaDesdeAnual
+            );
+            const vigAnterior = getVigenciaActiva(g, fechaFinMesAnterior);
+            const invertirHeredado =
+              isInversionCicloActivaEnFecha(g, fechaFinMesAnterior) ||
+              (cambioCicloActivo && fechaDesdeAnual >= fechaCambioCiclo);
+            const rotacionHeredada =
+              vigAnterior?.rotacion_mt_invertida ?? g.rotacion_mt_invertida ?? false;
+            const nuevaVig: VigenciaCuadrante = {
+              id: `vig_ciclo_${anioStr}`,
+              fecha_desde: fechaDesdeAnual,
+              descripcion: `Ciclo ${cicloNombre} (${anioStr})`,
+              invertir_ciclo: invertirHeredado,
+              division_mt: vigAnterior?.division_mt ?? true,
+              rotacion_mt_invertida: rotacionHeredada,
+              id_ciclo: selectedCicloId,
+            };
+            basePatch.vigencias = [...vigenciasSinAnio, nuevaVig].sort((a, b) =>
+              a.fecha_desde.localeCompare(b.fecha_desde)
+            );
+          }
+          return updateDoc(doc(db, 'grupos', g.id!), basePatch);
+        })
+      );
+
       await loadData();
       setIsCambioCicloModalOpen(false);
+      toast.success(`Ciclo "${cicloNombre}" aplicado (${alcanceCiclo === 'anual' ? `desde 01/01/${anioStr}` : 'base permanente'}).`, {
+        label: 'Deshacer',
+        onUndo: async () => {
+          await Promise.all(
+            undoSnapshots.map((s) =>
+              updateDoc(doc(db, 'grupos', s.id), {
+                id_ciclo: s.id_ciclo || '7x7_grupo',
+                vigencias: s.vigencias,
+                fecha_cambio_ciclo: s.fecha_cambio_ciclo,
+                cambio_ciclo_activo: s.cambio_ciclo_activo,
+              })
+            )
+          );
+          await loadData();
+        },
+      });
     } catch (err) {
       console.error('Error guardando cambio de ciclo:', err);
-      alert('Error al guardar la configuración del cambio de ciclo');
+      toast.error('Error al guardar la configuración del cambio de ciclo');
     } finally {
       setGuardandoCiclo(false);
     }
@@ -673,37 +970,21 @@ export default function Cuadrante() {
   );
 
   // Datos precalculados para el modal de celda abierta
-  const fechaCeldaStr = selectedCell ? toFechaISO(selectedCell.fecha) : '';
+  const primaryEditorCell = editorCells.length === 1 ? editorCells[0] : null;
+  const fechaCeldaStr = primaryEditorCell ? toFechaISO(primaryEditorCell.fecha) : '';
   const celdaSeleccionada =
-    selectedCell?.agente.id ? matrizMes[selectedCell.agente.id]?.[fechaCeldaStr] : undefined;
-  const extrasEnCelda = selectedCell
-    ? getExtrasEnDia(selectedCell.agente.id!, selectedCell.fecha)
+    primaryEditorCell?.agente.id ? matrizMes[primaryEditorCell.agente.id]?.[fechaCeldaStr] : undefined;
+  const extrasEnCelda = primaryEditorCell?.agente.id
+    ? getExtrasEnDia(primaryEditorCell.agente.id, primaryEditorCell.fecha)
     : [];
-  const ausenciasEnCelda = selectedCell
+  const ausenciasEnCelda = primaryEditorCell?.agente.id
     ? ausencias.filter(
       (a) =>
-        a.id_agente === selectedCell.agente.id &&
+        a.id_agente === primaryEditorCell.agente.id &&
         fechaCeldaStr >= a.fecha_inicio &&
         fechaCeldaStr <= a.fecha_fin
     )
     : [];
-
-  // Previsualización de coste de extra en el formulario
-  let previewExtra: { horas: number; coste: number } | null = null;
-  if (selectedCell && horaInicio && horaFin) {
-    const [hI, mI] = horaInicio.split(':').map(Number);
-    const [hF, mF] = horaFin.split(':').map(Number);
-    const dI = new Date(selectedCell.fecha);
-    dI.setHours(hI, mI, 0, 0);
-    const dF = new Date(selectedCell.fecha);
-    dF.setHours(hF, mF, 0, 0);
-    if (dF <= dI) dF.setDate(dF.getDate() + 1);
-    const h = (dF.getTime() - dI.getTime()) / 3600000;
-    previewExtra = {
-      horas: h,
-      coste: calcularCosteExtra(selectedCell.agente, dI, dF, config),
-    };
-  }
 
   return (
     <div className="space-y-3 flex flex-col h-full">
@@ -851,10 +1132,11 @@ export default function Cuadrante() {
           </button>
           <button
             onClick={handleOpenCambioCiclo}
-            className="bg-amber-600/20 text-amber-300 border border-amber-500/30 hover:bg-amber-500/30 px-2.5 py-1.5 rounded flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest transition-colors"
-            title="Configurar Cambio de Ciclo (respetando agentes exentos)"
+            className="bg-indigo-600/20 text-indigo-200 border border-indigo-500/40 hover:bg-indigo-500/30 px-2.5 py-1.5 rounded flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest transition-colors"
+            title="Ver o cambiar el ciclo de trabajo activo y la inversión post-vacacional"
           >
-            <ArrowLeftRight size={13} /> Cambio Ciclo
+            <Repeat size={13} className="text-indigo-400" />
+            <span>Ciclo: {cicloActivoResumen}</span>
           </button>
           {mesActualTieneManuales && (
             <button
@@ -923,10 +1205,14 @@ export default function Cuadrante() {
                   const diaSinServDetalle = getDiaSinServicioEnFecha(fStr, config);
                   const isWk = isWeekend(dia);
 
+                  const isHoy = fStr === todayISO;
                   let thClass = 'text-slate-400';
                   let titleTooltip = '';
 
-                  if (festivoDetalle) {
+                  if (isHoy) {
+                    thClass = 'bg-indigo-500/25 text-indigo-200 font-bold ring-1 ring-inset ring-indigo-400/60';
+                    titleTooltip = 'HOY';
+                  } else if (festivoDetalle) {
                     thClass = 'bg-rose-500/25 text-rose-300 font-bold';
                     titleTooltip = `Festivo Oficial: ${festivoDetalle.nombre}`;
                   } else if (diaSinServDetalle) {
@@ -940,12 +1226,17 @@ export default function Cuadrante() {
                     <th
                       key={fStr}
                       title={titleTooltip}
-                      className={`px-0.5 py-1 text-center border-r border-slate-800 font-normal min-w-[24px] ${thClass}`}
+                      className={`px-0.5 py-1 text-center border-r border-slate-800 font-normal min-w-[24px] relative ${thClass}`}
                     >
                       <div className="text-[9px] uppercase">
                         {format(dia, 'EEEEE', { locale: es })}
                       </div>
                       <div>{format(dia, 'd')}</div>
+                      {isHoy && (
+                        <span className="block text-[7px] leading-none font-bold text-indigo-300 tracking-tighter">
+                          HOY
+                        </span>
+                      )}
                     </th>
                   );
                 })}
@@ -982,7 +1273,7 @@ export default function Cuadrante() {
               </tr>
             </thead>
             <tbody>
-              {agentesOrdenados.map((agente) => {
+              {agentesOrdenados.map((agente, agIdx) => {
                 const { textoCorto, esCicloGrupo } = obtenerEtiquetaRegimen(
                   agente,
                   grupos,
@@ -998,12 +1289,14 @@ export default function Cuadrante() {
                   >
                     <td className="px-2.5 py-1 text-slate-200 border-r border-slate-800 sticky left-0 bg-slate-950 group-hover:bg-slate-900 shadow-[1px_0_0_0_#1e293b] z-10">
                       <div className="flex items-center justify-between gap-1">
-                        <span
-                          className="truncate font-bold text-slate-100 max-w-[105px]"
-                          title={agente.nombre}
+                        <button
+                          type="button"
+                          onClick={() => setFichaAgente(agente)}
+                          className="truncate font-bold text-slate-100 hover:text-indigo-300 max-w-[105px] text-left transition-colors"
+                          title={`Ver ficha anual de ${agente.nombre}`}
                         >
                           {agente.nombre}
-                        </span>
+                        </button>
                         <span
                           className="text-[8px] bg-slate-800 text-indigo-300 px-1 py-0.2 rounded border border-slate-700 font-mono shrink-0"
                           title="TIP / Placa"
@@ -1041,12 +1334,15 @@ export default function Cuadrante() {
                       </div>
                     </td>
 
-                    {daysInMonth.map((dia) => {
+                    {daysInMonth.map((dia, diaIdx) => {
                       const fStr = toFechaISO(dia);
+                      const isHoy = fStr === todayISO;
                       const celda = agente.id ? matrizMes[agente.id]?.[fStr] : undefined;
                       const extrasDelDia = agente.id ? getExtrasEnDia(agente.id, dia) : [];
                       const hasExtra = extrasDelDia.length > 0;
                       const { bg, text, textoMostrar } = estiloCelda(celda);
+                      const cellKey = agente.id ? keyOf(agente.id, dia) : '';
+                      const isSelected = cellKey !== '' && selectedKeys.has(cellKey);
 
                       const tooltipPartes: string[] = [];
                       if (celda?.detalle) tooltipPartes.push(celda.detalle);
@@ -1061,10 +1357,35 @@ export default function Cuadrante() {
                       return (
                         <td
                           key={fStr}
-                          onClick={() => abrirModalCelda(agente, dia)}
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || !agente.id) return;
+                            if (e.shiftKey && selectionAnchor) {
+                              e.preventDefault();
+                              seleccionarRectangulo(selectionAnchor, { agIdx, diaIdx });
+                              setDragMoved(true);
+                              return;
+                            }
+                            setSelectionAnchor({ agIdx, diaIdx });
+                            setDragMoved(false);
+                            setIsDraggingSelect(true);
+                          }}
+                          onMouseEnter={() => {
+                            if (!isDraggingSelect || !selectionAnchor) return;
+                            if (selectionAnchor.agIdx !== agIdx || selectionAnchor.diaIdx !== diaIdx) {
+                              setDragMoved(true);
+                              seleccionarRectangulo(selectionAnchor, { agIdx, diaIdx });
+                            }
+                          }}
+                          onClick={(e) => {
+                            if (e.shiftKey || dragMoved) {
+                              setDragMoved(false);
+                              return;
+                            }
+                            setSelectedKeys(new Set());
+                            abrirModalCelda(agente, dia);
+                          }}
                           title={tooltipPartes.join(' | ')}
-                          className={`border-r border-slate-800/50 text-center cursor-pointer hover:bg-slate-800/90 transition-colors relative select-none py-2 ${bg} ${text} ${celda?.esManual ? 'border-t-2 border-t-fuchsia-400' : ''
-                            }`}
+                          className={`border-r border-slate-800/50 text-center cursor-pointer hover:bg-slate-800/90 transition-colors relative select-none py-2 ${bg} ${text} ${celda?.esManual ? 'border-t-2 border-t-fuchsia-400' : ''} ${isHoy && !isSelected ? 'ring-1 ring-inset ring-indigo-500/35' : ''} ${isSelected ? 'ring-2 ring-inset ring-amber-400 bg-amber-500/20' : ''}`}
                         >
                           {textoMostrar}
                           {hasExtra && (
@@ -1170,556 +1491,126 @@ export default function Cuadrante() {
       </div>
 
       {/* Modal de Importación de Excel */}
-      {isImportModalOpen && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded shadow-2xl w-full max-w-2xl flex flex-col">
-            <div className="p-4 border-b border-slate-800 flex justify-between items-center bg-slate-950">
-              <h2 className="text-[12px] font-bold text-slate-100 uppercase tracking-widest flex items-center gap-2">
-                <Upload size={16} className="text-fuchsia-400" /> Importar Cuadrante desde Excel
-              </h2>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsImportModalOpen(false);
-                  setImportResult(null);
-                }}
-                className="text-slate-500 hover:text-slate-200"
-                aria-label="Cerrar modal"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="p-6 flex flex-col gap-4">
-              <div className="bg-amber-500/10 border border-amber-500/20 p-4 rounded text-xs text-amber-200 font-mono">
-                <strong className="block mb-1.5 text-amber-400 font-bold uppercase tracking-widest text-[10px]">
-                  Formato Compatible (Ida y Vuelta)
-                </strong>
-                Puedes descargar primero el botón <strong>Excel</strong> de cualquier mes, editar las casillas que necesites y volver a subirlo aquí. Requiere cabecera con el mes (ej. &quot;SEPTIEMBRE - 2026&quot;) y fila con &quot;TIP&quot;, &quot;AGENTE&quot; y los días 1..31.
-              </div>
+      <ModalImportarExcel
+        open={isImportModalOpen}
+        onClose={() => {
+          setIsImportModalOpen(false);
+          setImportResult(null);
+        }}
+        importando={importando}
+        importResult={importResult}
+        onFileChange={handleFileChange}
+        onGuardarImportacion={handleGuardarImportacion}
+      />
 
-              <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-2">
-                  Archivo Excel (.xlsx, .xls, .csv)
-                </label>
-                <input
-                  type="file"
-                  accept=".xlsx, .xls, .csv"
-                  onChange={handleFileChange}
-                  className="block w-full text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-indigo-300 hover:file:bg-slate-700 cursor-pointer"
-                />
-              </div>
-
-              {importando && (
-                <div className="text-center text-slate-400 font-mono text-xs py-3">
-                  Procesando archivo...
-                </div>
-              )}
-
-              {importResult && !importando && (
-                <div className="mt-2 border border-slate-700 rounded overflow-hidden font-mono text-xs">
-                  <div className="bg-slate-800 p-3 flex justify-between items-center">
-                    <span className="text-slate-200 font-bold">
-                      Mes Detectado: {importResult.mes_anio}
-                    </span>
-                    <span className="text-emerald-400 font-bold">
-                      {importResult.turnosImportados.length} agentes reconocidos
-                    </span>
-                  </div>
-                  {importResult.errores.length > 0 && (
-                    <div className="bg-rose-500/10 p-3 max-h-40 overflow-y-auto">
-                      <h4 className="text-rose-400 font-bold text-[10px] uppercase mb-1.5">
-                        Advertencias:
-                      </h4>
-                      <ul className="list-disc list-inside text-rose-300 text-[11px] space-y-1">
-                        {importResult.errores.map((e, idx) => (
-                          <li key={idx}>{e}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div className="p-4 border-t border-slate-800 flex gap-2 justify-end bg-slate-950">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsImportModalOpen(false);
-                  setImportResult(null);
-                }}
-                className="px-4 py-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest hover:text-slate-200"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleGuardarImportacion}
-                disabled={
-                  !importResult || importResult.turnosImportados.length === 0 || importando
-                }
-                className="bg-fuchsia-600 disabled:opacity-50 disabled:cursor-not-allowed hover:bg-fuchsia-500 text-white px-5 py-2 rounded text-[10px] font-bold uppercase tracking-widest transition-colors"
-              >
-                {importando ? 'Guardando...' : 'Confirmar y Aplicar'}
-              </button>
-            </div>
-          </div>
+      {/* Barra flotante de edición múltiple */}
+      {selectedKeys.size > 0 && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 bg-slate-900/95 border border-amber-500/40 rounded-2xl shadow-2xl px-4 py-2.5 flex flex-wrap items-center gap-2 backdrop-blur-md">
+          <span className="text-[11px] font-mono font-bold text-amber-300 mr-1">
+            {selectedKeys.size} casilla{selectedKeys.size > 1 ? 's' : ''}
+          </span>
+          {(['M', 'T', 'N', 'L', 'V', 'AP'] as const).map((cod) => (
+            <button
+              key={cod}
+              type="button"
+              onClick={() => aplicarTurnoSeleccionMultiple(cod)}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono font-bold text-slate-100 transition-colors"
+            >
+              {cod}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => aplicarTurnoSeleccionMultiple('')}
+            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-amber-500/30 text-[10px] font-mono font-bold text-amber-300 transition-colors"
+          >
+            Auto
+          </button>
+          <button
+            type="button"
+            onClick={abrirModalSeleccionMultiple}
+            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-[10px] font-mono font-bold text-white transition-colors"
+          >
+            Más códigos...
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedKeys(new Set())}
+            className="p-1 text-slate-400 hover:text-white"
+            title="Limpiar selección (Esc)"
+          >
+            <X size={14} />
+          </button>
+          <span className="hidden md:inline text-[9px] font-mono text-slate-500 ml-1">
+            Atajos: M T N L V · Supr=Auto · Esc
+          </span>
         </div>
       )}
 
-      {/* Modal de Control Total de Celda */}
-      {selectedCell && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded shadow-2xl w-full max-w-lg flex flex-col max-h-[92vh]">
-            <div className="p-4 border-b border-slate-800 flex justify-between items-start gap-2 bg-slate-950/60">
-              <div>
-                <h2 className="text-[12px] font-bold text-slate-100 uppercase tracking-widest flex items-center gap-2">
-                  <Edit3 size={14} className="text-indigo-400" />
-                  Control de Casilla — {format(selectedCell.fecha, 'dd/MM/yyyy')}
-                </h2>
-                <p className="text-[11px] font-mono text-indigo-300 font-bold mt-0.5">
-                  #{selectedCell.agente.placa} · {selectedCell.agente.nombre} ({selectedCell.agente.categoria})
-                </p>
-                {celdaSeleccionada && (
-                  <p className="text-[10px] font-mono text-slate-400 mt-1">
-                    Actual: <strong className="text-slate-200">{celdaSeleccionada.valor}</strong> — {celdaSeleccionada.detalle}
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedCell(null)}
-                className="text-slate-500 hover:text-slate-200 p-1"
-                aria-label="Cerrar"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* Pestañas */}
-            <div className="flex border-b border-slate-800 bg-slate-950/30">
-              <button
-                type="button"
-                onClick={() => setActiveTab('manual')}
-                className={`flex-1 py-2.5 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors ${activeTab === 'manual'
-                  ? 'border-fuchsia-500 text-fuchsia-300 bg-fuchsia-500/10'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-              >
-                1. Turno Manual
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('ausencia')}
-                className={`flex-1 py-2.5 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors ${activeTab === 'ausencia'
-                  ? 'border-indigo-500 text-indigo-300 bg-indigo-500/10'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-              >
-                2. Ausencia / AP ({ausenciasEnCelda.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('extra')}
-                className={`flex-1 py-2.5 text-[10px] font-bold uppercase tracking-widest border-b-2 transition-colors ${activeTab === 'extra'
-                  ? 'border-emerald-500 text-emerald-300 bg-emerald-500/10'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-              >
-                3. Horas Extras ({extrasEnCelda.length})
-              </button>
-            </div>
-
-            <div className="p-5 overflow-y-auto space-y-4">
-              {/* PESTAÑA 1: TURNO MANUAL (NIVEL 1) */}
-              {activeTab === 'manual' && (
-                <div className="space-y-4">
-                  <p className="text-[10px] font-mono text-slate-400 leading-relaxed">
-                    Fuerza cualquier código sobre esta casilla o un rango de días (máxima prioridad). El resto del grupo reajustará automáticamente su división M/T si cambia el número de efectivos operativos.
-                  </p>
-
-                  <div>
-                    <label className="block text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                      Aplicar hasta fecha (deja igual para un solo día)
-                    </label>
-                    <input
-                      type="date"
-                      min={fechaCeldaStr}
-                      value={fechaFinManual}
-                      onChange={(e) => setFechaFinManual(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-fuchsia-500 [color-scheme:dark]"
-                    />
-                  </div>
-
-                  <div>
-                    <span className="block text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-1.5">
-                      Selección Rápida (1 Clic)
-                    </span>
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                      {CODIGOS_RAPIDOS.map((item) => (
-                        <button
-                          key={item.codigo}
-                          type="button"
-                          disabled={guardandoManual}
-                          onClick={() => aplicarTurnoManualRango(item.codigo)}
-                          className={`px-2 py-2 rounded border font-mono text-[10px] font-bold transition-colors flex flex-col items-center justify-center ${item.color}`}
-                        >
-                          <span>{item.codigo}</span>
-                          <span className="text-[8px] font-normal opacity-80">{item.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (nuevoTurnoManual.trim()) aplicarTurnoManualRango(nuevoTurnoManual);
-                    }}
-                    className="flex gap-2 pt-2 border-t border-slate-800"
-                  >
-                    <input
-                      type="text"
-                      maxLength={4}
-                      placeholder="Otro código (ej. F, C...)"
-                      value={nuevoTurnoManual}
-                      onChange={(e) => setNuevoTurnoManual(e.target.value.toUpperCase())}
-                      className="flex-1 bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 uppercase outline-none focus:border-fuchsia-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={guardandoManual || !nuevoTurnoManual.trim()}
-                      className="px-3 py-1.5 bg-fuchsia-600 hover:bg-fuchsia-500 disabled:opacity-50 text-white text-[10px] font-bold uppercase tracking-widest rounded transition-colors"
-                    >
-                      Fijar Código
-                    </button>
-                  </form>
-
-                  <div className="flex justify-between items-center pt-3 border-t border-slate-800">
-                    <button
-                      type="button"
-                      disabled={guardandoManual}
-                      onClick={() => aplicarTurnoManualRango('')}
-                      className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 text-[10px] font-bold uppercase tracking-widest rounded flex items-center gap-1.5 transition-colors"
-                    >
-                      <Eraser size={13} /> Restaurar a Automático
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedCell(null)}
-                      className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400 hover:text-slate-200"
-                    >
-                      Cerrar
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* PESTAÑA 2: AUSENCIAS / PERMISOS */}
-              {activeTab === 'ausencia' && (
-                <div className="space-y-4">
-                  {ausenciasEnCelda.length > 0 && (
-                    <div className="space-y-1.5">
-                      <span className="block text-[9px] font-bold text-rose-300 uppercase tracking-widest">
-                        Ausencias Activas en esta Fecha
-                      </span>
-                      {ausenciasEnCelda.map((aus) => (
-                        <div
-                          key={aus.id}
-                          className="flex items-center justify-between bg-rose-500/10 border border-rose-500/30 rounded px-3 py-2 font-mono text-[10px]"
-                        >
-                          <div>
-                            <strong className="text-rose-300">{aus.tipo}</strong>
-                            <span className="text-slate-300 ml-2">
-                              {aus.fecha_inicio} → {aus.fecha_fin}
-                            </span>
-                          </div>
-                          {aus.id && (
-                            <button
-                              type="button"
-                              onClick={() => handleEliminarAusencia(aus.id!)}
-                              className="text-rose-400 hover:text-rose-200 p-1 flex items-center gap-1 font-bold"
-                              title="Eliminar ausencia"
-                            >
-                              <Trash2 size={13} /> Quitar
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {celdaSeleccionada?.origen === 'estado_plantilla' && (
-                    <div className="bg-amber-500/10 border border-amber-500/30 rounded p-2.5 text-[10px] font-mono text-amber-200">
-                      Este efectivo tiene un período activo en <strong>Plantilla</strong> ({celdaSeleccionada.detalle}). Puedes gestionarlo o darle el alta desde la sección Plantilla.
-                    </div>
-                  )}
-
-                  <form onSubmit={handleGuardarAusencia} className="space-y-3">
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                        Registrar Nueva Ausencia / Permiso
-                      </label>
-                      <select
-                        required
-                        value={tipoAusencia}
-                        onChange={(e) => setTipoAusencia(e.target.value as TipoAusencia)}
-                        className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-indigo-500"
-                      >
-                        <option value="AP">ASUNTOS PROPIOS (AP)</option>
-                        <option value="V">VACACIONES INDIVIDUALES (V)</option>
-                        <option value="IT">BAJA MÉDICA (IT)</option>
-                        <option value="CS">COMISIÓN DE SERVICIO (CS)</option>
-                        <option value="EX">EXCEDENCIA (EX)</option>
-                        <option value="J">CITACIÓN JUDICIAL / JUICIO (J)</option>
-                      </select>
-                    </div>
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                          Fecha Inicio
-                        </label>
-                        <input
-                          required
-                          type="date"
-                          value={fechaInicioAusencia}
-                          onChange={(e) => {
-                            setFechaInicioAusencia(e.target.value);
-                            if (fechaFinAusencia < e.target.value) setFechaFinAusencia(e.target.value);
-                          }}
-                          className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-indigo-500 [color-scheme:dark]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[9px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                          Fecha Fin (Inclusive)
-                        </label>
-                        <input
-                          required
-                          type="date"
-                          min={fechaInicioAusencia}
-                          value={fechaFinAusencia}
-                          onChange={(e) => setFechaFinAusencia(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-indigo-500 [color-scheme:dark]"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCell(null)}
-                        className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400 hover:text-slate-200"
-                      >
-                        Cancelar
-                      </button>
-                      <button
-                        type="submit"
-                        className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-bold uppercase tracking-widest rounded transition-colors"
-                      >
-                        Guardar Ausencia
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              )}
-
-              {/* PESTAÑA 3: HORAS EXTRAORDINARIAS */}
-              {activeTab === 'extra' && (
-                <div className="space-y-4">
-                  {extrasEnCelda.length > 0 && (
-                    <div className="space-y-1.5">
-                      <span className="block text-[9px] font-bold text-emerald-300 uppercase tracking-widest">
-                        Servicios Extraordinarios en esta Fecha
-                      </span>
-                      {extrasEnCelda.map((ex) => (
-                        <div
-                          key={ex.id}
-                          className="flex items-center justify-between bg-emerald-500/10 border border-emerald-500/30 rounded px-3 py-2 font-mono text-[10px]"
-                        >
-                          <div>
-                            <div className="text-emerald-300 font-bold">
-                              {format(parseISO(ex.fecha_inicio), 'HH:mm')} -{' '}
-                              {format(parseISO(ex.fecha_fin), 'HH:mm')} ({ex.horas_totales.toFixed(1)}h · €
-                              {ex.coste_calculado.toFixed(2)})
-                            </div>
-                            <div className="text-slate-300">{ex.motivo}</div>
-                          </div>
-                          {ex.id && (
-                            <button
-                              type="button"
-                              onClick={() => handleEliminarExtra(ex.id!)}
-                              className="text-rose-400 hover:text-rose-200 p-1 flex items-center gap-1 font-bold"
-                              title="Eliminar servicio extraordinario"
-                            >
-                              <Trash2 size={13} /> Quitar
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleGuardarExtra} className="space-y-3">
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                          Hora Inicio
-                        </label>
-                        <input
-                          required
-                          type="time"
-                          value={horaInicio}
-                          onChange={(e) => setHoraInicio(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-500 [color-scheme:dark]"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                          Hora Fin
-                        </label>
-                        <input
-                          required
-                          type="time"
-                          value={horaFin}
-                          onChange={(e) => setHoraFin(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-500 [color-scheme:dark]"
-                        />
-                      </div>
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                        Motivo (Informe para Intervención)
-                      </label>
-                      <input
-                        required
-                        type="text"
-                        value={motivo}
-                        onChange={(e) => setMotivo(e.target.value)}
-                        placeholder="Ej. Refuerzo fiestas patronales / Turno noche"
-                        className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-emerald-500"
-                      />
-                    </div>
-
-                    {previewExtra && (
-                      <div className="bg-slate-950 p-2.5 rounded border border-slate-800 border-l-2 border-l-emerald-500 text-[10px] font-mono text-slate-300 flex justify-between items-center">
-                        <span>Duración: <strong>{previewExtra.horas.toFixed(2)} h</strong></span>
-                        <span className="text-emerald-400 font-bold">
-                          Importe estimado: €{previewExtra.coste.toFixed(2)}
-                        </span>
-                      </div>
-                    )}
-
-                    <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedCell(null)}
-                        className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400 hover:text-slate-200"
-                      >
-                        Cerrar
-                      </button>
-                      <button
-                        type="submit"
-                        className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-slate-950 text-[10px] font-bold uppercase tracking-widest rounded transition-colors"
-                      >
-                        Añadir Extra
-                      </button>
-                    </div>
-                  </form>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Modal Compartido de Control de Casilla / Selección Múltiple */}
+      <EditorCeldas
+        open={editorOpen}
+        onClose={() => setEditorOpen(false)}
+        cells={editorCells}
+        titlePrefix="Control de Casilla"
+        celdaActual={celdaSeleccionada}
+        enableAusenciasExtras={true}
+        config={config}
+        ausenciasEnCelda={ausenciasEnCelda}
+        extrasEnCelda={extrasEnCelda}
+        onAplicarCodigo={(codigo, fechaFinRango) =>
+          aplicarCodigoACeldas(editorCells, codigo, fechaFinRango)
+        }
+        onGuardarAusencia={handleGuardarAusencia}
+        onEliminarAusencia={handleEliminarAusencia}
+        onGuardarExtra={handleGuardarExtra}
+        onEliminarExtra={handleEliminarExtra}
+      />
 
       {/* Modal Cambio de Ciclo */}
-      {isCambioCicloModalOpen && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 p-4 backdrop-blur-sm">
-          <div className="bg-slate-900 border border-slate-800 rounded shadow-2xl w-full max-w-md flex flex-col">
-            <div className="p-4 border-b border-slate-800">
-              <h2 className="text-[12px] font-bold text-slate-100 uppercase tracking-widest flex items-center gap-2">
-                <ArrowLeftRight size={16} className="text-amber-400" /> Cambio de Ciclo Policial
-              </h2>
-              <p className="text-[10px] font-mono text-slate-400 mt-0.5">
-                Inversión de semanas de trabajo (los agentes marcados como &quot;Exento de cambio de ciclo&quot; mantendrán sus semanas fijas).
-              </p>
-            </div>
+      <ModalCambioCiclo
+        open={isCambioCicloModalOpen}
+        onClose={() => setIsCambioCicloModalOpen(false)}
+        grupos={grupos}
+        catalogoCiclos={catalogoCiclos}
+        anioActual={currentDate.getFullYear()}
+        selectedGrupoCicloId={selectedGrupoCicloId}
+        onSelectGrupoCiclo={handleSelectGrupoCiclo}
+        selectedCicloId={selectedCicloId}
+        onCicloChange={setSelectedCicloId}
+        alcanceCiclo={alcanceCiclo}
+        onAlcanceChange={setAlcanceCiclo}
+        fechaCambioCiclo={fechaCambioCiclo}
+        onFechaChange={setFechaCambioCiclo}
+        cambioCicloActivo={cambioCicloActivo}
+        onActivoChange={setCambioCicloActivo}
+        guardandoCiclo={guardandoCiclo}
+        onSubmit={handleGuardarCambioCiclo}
+      />
 
-            <form onSubmit={handleGuardarCambioCiclo} className="p-5 space-y-4">
-              <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                  Grupo Afectado
-                </label>
-                <select
-                  value={selectedGrupoCicloId}
-                  onChange={(e) => handleSelectGrupoCiclo(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-amber-500"
-                >
-                  {grupos.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.nombre.toUpperCase()}
-                    </option>
-                  ))}
-                  {grupos.length > 1 && <option value="ALL">TODOS LOS GRUPOS</option>}
-                </select>
-              </div>
+      {/* Ficha completa del Agente */}
+      <FichaAgenteModal
+        open={!!fichaAgente}
+        onClose={() => setFichaAgente(null)}
+        agente={fichaAgente}
+        anio={currentDate.getFullYear()}
+        grupos={grupos}
+        config={config}
+        ausencias={ausencias}
+        extras={extras}
+        turnosImportados={turnosImportados}
+      />
 
-              <div>
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1">
-                  Fecha de Entrada en Vigor
-                </label>
-                <input
-                  required
-                  type="date"
-                  value={fechaCambioCiclo}
-                  onChange={(e) => setFechaCambioCiclo(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded px-3 py-1.5 text-[11px] font-mono text-slate-200 outline-none focus:border-amber-500 [color-scheme:dark]"
-                />
-              </div>
-
-              <div className="bg-slate-950 p-3 rounded border border-slate-800/80 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold text-slate-300 uppercase tracking-widest">
-                    Inversión de Ciclo Activa
-                  </span>
-                  <label className="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={cambioCicloActivo}
-                      onChange={(e) => setCambioCicloActivo(e.target.checked)}
-                      className="sr-only peer"
-                    />
-                    <div className="w-9 h-5 bg-slate-800 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-amber-600" />
-                  </label>
-                </div>
-                <p className="text-[10px] font-mono text-slate-400 leading-relaxed">
-                  {cambioCicloActivo
-                    ? '✓ Activado: Desde la fecha indicada se invierten las semanas de trabajo/descanso del grupo.'
-                    : '✗ Desactivado: El grupo mantiene su patrón 7x7 continuo sin saltos.'}
-                </p>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setIsCambioCicloModalOpen(false)}
-                  className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest text-slate-400 hover:text-slate-200"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={guardandoCiclo}
-                  className="px-4 py-1.5 bg-amber-600 hover:bg-amber-500 text-slate-950 font-bold text-[10px] uppercase tracking-widest rounded transition-colors disabled:opacity-50"
-                >
-                  {guardandoCiclo ? 'Guardando...' : 'Aplicar'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Modal Opciones de Exportación (Meses y Columnas) */}
+      <ModalExportar
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        formatoInicial={exportFormat}
+        anio={currentDate.getFullYear()}
+        mesActualIdx={currentDate.getMonth()}
+        mostrarColumnaExtras={true}
+        onConfirmar={handleConfirmarExportacion}
+      />
     </div>
   );
 }

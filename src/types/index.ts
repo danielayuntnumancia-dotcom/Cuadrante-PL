@@ -12,6 +12,8 @@ export interface DefinicionCiclo {
   id: string;
   nombre: string;
   es_sistema?: boolean; // Protege contra borrado accidental (pero permite edición total)
+  type?: 'simple' | 'compound'; // Por defecto 'simple' para compatibilidad con ciclos antiguos
+  pattern?: (0 | 1)[]; // Array binario de longitud N días (1 = Trabajo, 0 = Libre) cuando type === 'compound'
   modo: ModoCadenciaCiclo;
   dias_trabajo?: number; // modo === 'bloques' (ej. 7)
   dias_descanso?: number; // modo === 'bloques' (ej. 7)
